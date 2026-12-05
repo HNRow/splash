@@ -188,11 +188,21 @@ def _thinking_budget(thinking):
     if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
         return None
     budget = thinking.get("budget_tokens")
-    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1024:
+    # 兼容客户端：缺省或 null 不设上限；1024.0、"1024" 等数值取整；低于 1024 抬到 1024。
+    if budget is None:
+        return None
+    if isinstance(budget, str):
+        try:
+            budget = float(budget.strip())
+        except ValueError:
+            budget = None
+    if isinstance(budget, float) and budget.is_integer():
+        budget = int(budget)
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
         raise APIError(
             400, "thinking.budget_tokens must be an integer of at least 1024"
         )
-    return budget
+    return max(budget, 1024)
 
 
 def to_chat_prompt(body, *, thinking_resolver):

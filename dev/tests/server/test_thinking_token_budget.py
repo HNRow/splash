@@ -313,9 +313,11 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
     def test_messages_budget_tokens_follow_the_messages_rules(self):
         harness, runtime = self.harness(max_context=4096)
         for budget_tokens, message in (
-            (None, "thinking.budget_tokens must be an integer of at least 1024"),
-            (1023, "thinking.budget_tokens must be an integer of at least 1024"),
+            (0, "thinking.budget_tokens must be an integer of at least 1024"),
+            (-1, "thinking.budget_tokens must be an integer of at least 1024"),
             (True, "thinking.budget_tokens must be an integer of at least 1024"),
+            ("many", "thinking.budget_tokens must be an integer of at least 1024"),
+            (1024.5, "thinking.budget_tokens must be an integer of at least 1024"),
         ):
             with self.subTest(budget_tokens=budget_tokens):
                 thinking = {"type": "enabled"}
@@ -328,6 +330,26 @@ class ThinkingTokenBudgetTests(unittest.TestCase):
                     message,
                 )
         self.assertEqual(runtime.requests, [])
+
+    def test_messages_budget_tokens_below_1024_rise_to_1024(self):
+        # 客户端常送低于 Messages 下限的预算：按 1024 封顶思考，不拒绝请求。
+        harness, runtime = self.harness(max_context=4096)
+        for budget_tokens in (1, 10, 1023, 1024.0, "1024", " 512 "):
+            self.post(
+                harness,
+                "/v1/messages",
+                fixtures.anthropic_body(
+                    max_tokens=2048,
+                    thinking={"type": "enabled", "budget_tokens": budget_tokens},
+                ),
+            )
+        self.assertEqual(self.frames(runtime), [budget(1024)] * 6)
+
+    def test_messages_enabled_thinking_without_budget_tokens_sets_no_cap(self):
+        harness, runtime = self.harness(max_context=4096)
+        for thinking in ({"type": "enabled"}, {"type": "enabled", "budget_tokens": None}):
+            self.post(harness, "/v1/messages", fixtures.anthropic_body(max_tokens=2048, thinking=thinking))
+        self.assertEqual(self.frames(runtime), [None] * 2)
 
     def test_messages_budget_tokens_at_or_above_max_tokens_set_no_cap(self):
         # Messages allows such a budget with interleaved thinking, and one the

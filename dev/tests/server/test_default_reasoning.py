@@ -288,7 +288,7 @@ class ServerReasoningEffortTests(unittest.TestCase):
         (
             "/v1/messages",
             fixtures.anthropic_body,
-            {"thinking": {"type": "enabled", "budget_tokens": 10}},
+            {"thinking": {"type": "enabled", "budget_tokens": 0}},
         ),
         (
             "/v1/messages",
