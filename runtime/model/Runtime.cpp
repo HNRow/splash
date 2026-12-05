@@ -558,7 +558,7 @@ struct Runtime::Impl {
     // The rows of its path, from its anchor's, whose selections are its
     // target's own: every one, or those before a thinking cutoff's row, from
     // which the cutoff selects the end of thinking.
-    uint32_t ownSelections = ExecutionLimits::targetVerifyRows;
+    uint32_t ownSelections = ExecutionLimits::maximumVerifyRows;
     // The state its item captures (prepareDecodeCapture), sealed with these
     // lengths when the lane retains the rows before its boundary.
     QwenStateReservation *capture = nullptr;
@@ -936,6 +936,8 @@ struct Runtime::Impl {
         },
         geometry.layout);
     prefillClasses = operators.prefillRowClasses(moe, relativeAttention, geometry.target.kvLayout);
+    // 宽 Copy Draft：DeepSeek-V4.1 无 GDN / relative attention，lane 可用满 32 行。
+    ops::setWideLaneCap(geometry.target.verifyRows);
     if (value.verifyRows == VerifyRows::Auto) {
       // DSpark's confidences are its own: its lanes' models start from its
       // prior.
@@ -1732,7 +1734,7 @@ struct Runtime::Impl {
   // against the decode arena's rows.
   ops::LaneRows laneRows(uint32_t lane) const {
     const ops::LaneRows rows = *contents<ops::LaneRows>(decodeArena->get(lane, DecodeTensor::LaneLayout), "lane rows");
-    if (!rows.rows || rows.rows > ExecutionLimits::targetVerifyRows ||
+    if (!rows.rows || rows.rows > ExecutionLimits::maximumVerifyRows ||
         uint64_t{rows.first} + rows.rows > geometry.target.stepRows())
       throw std::runtime_error("draft selector produced invalid lane rows");
     return rows;
@@ -2320,9 +2322,9 @@ struct Runtime::Impl {
   // history; the next decode prepares its own. With `ownTapes`, each lane
   // its own GDN tape slots (encodeTargetDecodeForward): lanes of one request.
   void prepareLongestVerify(std::span<Request *const> entries, bool ownTapes = false) {
-    const uint32_t history = geometry.target.contextTokens() - kDecodeRows;
+    const uint32_t history = geometry.target.contextTokens() - geometry.target.verifyRows;
     const std::vector<uint32_t> tokens(history);
-    const std::vector<uint32_t> pages((history + kDecodeRows + kv::kPageTokens - 1) / kv::kPageTokens);
+    const std::vector<uint32_t> pages((history + geometry.target.verifyRows + kv::kPageTokens - 1) / kv::kPageTokens);
     std::vector<ModelBatchItem> items(entries.size());
     for (uint32_t lane = 0; lane < entries.size(); ++lane) {
       QwenTargetRequest request = targetRequest(*entries[lane]);
@@ -2346,11 +2348,12 @@ struct Runtime::Impl {
   // them, every kernel a step of any rows and cap within mostStepRows runs,
   // so that no cycle --verify-rows auto chooses creates one while serving.
   [[nodiscard]] std::vector<ops::StepRows> preparedSteps(uint32_t lanes) const {
-    const uint32_t most = std::min(mostStepRows, lanes * kDecodeRows);
+    // 宽上限按家族与路数（ops::wideLaneCap）：Qwen 16 行；DS41 1–4 路 32 行，5–8 路 16 行。
+    const uint32_t wide = ops::wideLaneCap(lanes), most = std::min(mostStepRows, lanes * wide);
     std::vector<ops::StepRows> steps;
     for (uint32_t rows = lanes; rows <= most; ++rows)
       if (rows == most || rows == lanes * kDraftRows || std::ranges::binary_search(stepClasses[lanes - 1], rows + 1))
-        for (const uint32_t cap : {kDraftRows, kDecodeRows})
+        for (const uint32_t cap : {kDraftRows, wide})
           if (rows <= lanes * cap)
             steps.push_back({lanes, rows, cap});
     return steps;
@@ -2374,7 +2377,7 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < width; ++lane) {
       Request &entry = *entries[lane];
       prepareDecodeLane(entry, items[lane], lane);
-      depths[lane] = kDecodeRows - 1;
+      depths[lane] = geometry.target.verifyRows - 1;
       proposals[lane] = proposeChain(entry, lane, samplingPolicy(entry), depths[lane]);
       positions[lane] = items[lane].logicalPosition;
     }
@@ -2384,7 +2387,8 @@ struct Runtime::Impl {
       draft.prepareAlternates();
       target.prepareAlternates();
       if (draftModel)
-        addRopeTables(draft, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, width), width * kDecodeRows,
+        addRopeTables(draft, {}, 0, decodeArena->batchSlice(DecodeTensor::DraftPositions, width),
+                      width * ExecutionLimits::maximumVerifyRows,
                       {}, {}, decodeArena->batchSlice(DecodeTensor::DraftRopeCos, width),
                       decodeArena->batchSlice(DecodeTensor::DraftRopeSin, width));
       if (drafts())
@@ -2758,13 +2762,13 @@ struct Runtime::Impl {
               geometry.target.maskToken);
     targetModel->prepareVerifyLane(lane, item.logicalPosition, targetRequest(entry));
 
-    // The draft's RoPE rows are its verify block's positions, kDecodeRows a
-    // lane, the draft's rows the first: the draft is a text model over
+    // The draft's RoPE rows are its verify block's positions, the ABI's most
+    // rows a lane (ExecutionLimits::maximumVerifyRows), the draft's rows the first: the draft is a text model over
     // logical positions.
     auto *draftPositions =
         contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftPositions),
                            "decode draft RoPE positions");
-    for (uint32_t row = 0; row < kDecodeRows; ++row)
+    for (uint32_t row = 0; row < ExecutionLimits::maximumVerifyRows; ++row)
       draftPositions[row] = static_cast<uint32_t>(item.logicalPosition + row);
   }
 
@@ -2802,7 +2806,7 @@ struct Runtime::Impl {
     auto *reservation = dynamic_cast<QwenStateReservation *>(capture.reservation.get());
     if (item.stateCaptures.size() > 1 || !reservation || !capturesInDecode() ||
         capture.tokens <= item.logicalPosition ||
-        capture.tokens > item.logicalPosition + std::min(ExecutionLimits::targetVerifyRows,
+        capture.tokens > item.logicalPosition + std::min(ExecutionLimits::maximumVerifyRows,
                                                          entry.maxNewTokens - entry.generatedTokens))
       throw std::invalid_argument("invalid decode state capture");
     if (capture.tokens > item.logicalPosition + laneResult.maximumRetained)
@@ -3081,7 +3085,7 @@ struct Runtime::Impl {
   // draft's rows are dead, so its lane grows no tree and its chances are its
   // tokens' alone (laneCurve).
   LaneProposals proposeForcedChain(uint32_t lane, std::span<const uint32_t> tokens, uint32_t depth) {
-    const auto chain = static_cast<uint32_t>(std::min<size_t>({tokens.size(), depth, SPLASH_TREE_CHAIN_TOKENS}));
+    const auto chain = static_cast<uint32_t>(std::min<size_t>({tokens.size(), depth, ops::wideLaneCap() - 1}));
     std::copy_n(tokens.begin(), chain,
                 contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"));
     std::fill_n(contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates"),
@@ -3109,7 +3113,7 @@ struct Runtime::Impl {
     const LookupIndex &index = entry.lookup;
     if (index.tokens().size() != entry.tokens.size() + 1 || index.tokens().back() != *entry.pendingToken)
       throw std::logic_error("a lookup index does not hold its request's tokens");
-    const std::span<const uint32_t> chain = index.proposals(std::min(depth, SPLASH_TREE_CHAIN_TOKENS));
+    const std::span<const uint32_t> chain = index.proposals(std::min(depth, ops::wideLaneCap() - 1));
     if (chain.empty())
       return {};
     const uint32_t length = index.match().length;
@@ -3147,7 +3151,7 @@ struct Runtime::Impl {
       return;
     const uint32_t size =
         std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
-                 ExecutionLimits::targetVerifyRows);
+                 ExecutionLimits::maximumVerifyRows);
     const uint32_t *tokens =
         contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeTokens), "draft tree tokens");
     const ops::TreeRow *tree = contents<ops::TreeRow>(decodeArena->get(lane, DecodeTensor::DraftTrees), "draft trees");
@@ -3592,7 +3596,7 @@ struct Runtime::Impl {
         continue;
       const uint32_t size =
           std::min(*contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
-                   ExecutionLimits::targetVerifyRows);
+                   ExecutionLimits::maximumVerifyRows);
       const std::span<const uint32_t> treeTokens(
           contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeTokens), "draft tree tokens"), size);
       const std::span<const ops::TreeRow> tree(
@@ -3612,7 +3616,7 @@ struct Runtime::Impl {
         const DecodeLaneResult &laneResult = lanes[lane];
         const uint32_t size = std::min(
             *contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
-            ExecutionLimits::targetVerifyRows);
+            ExecutionLimits::maximumVerifyRows);
         // The lane's retained tokens are its target's selections along its
         // path, which label each row of its tree under one of them.
         observed[lane].samples = samplingEnabled(*laneResult.request);
@@ -4574,8 +4578,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // rows below propose.
     const ops::SamplingPolicy policy = Impl::samplingPolicy(entry);
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
-    const uint32_t left = impl_->verifyBudget ? remaining : kDecodeRows;
-    depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
+    const uint32_t blockRows = impl_->geometry.target.verifyRows;
+    const uint32_t left = impl_->verifyBudget ? remaining : blockRows;
+    depths[lane] = std::min({left, blockRows, cutoff && cutoff->row ? cutoff->row + 1 : blockRows}) - 1;
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
     curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
     // The rows the lane holds: its anchor and its tree to its depth, DSpark's
@@ -4620,7 +4625,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     laneResult.forcedChain = proposals[lane].forced;
     if (const auto cutoff = Impl::samplingPolicy(entry).thinkingCutoff) {
       laneResult.endDrafts = cutoff->replacedProposals();
-      laneResult.ownSelections = std::min(cutoff->row, ExecutionLimits::targetVerifyRows);
+      laneResult.ownSelections = std::min(cutoff->row, ExecutionLimits::maximumVerifyRows);
     }
 
     impl_->prepareDecodeLane(entry, item, lane);
@@ -4646,7 +4651,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
       // The draft's RoPE rows alone: the target's follow the layout the
       // cycle's selector writes (encodeBatchVerifyInput).
       impl_->addRopeTables(draft, {}, 0, impl_->decodeArena->batchSlice(DecodeTensor::DraftPositions, width),
-                           width * kDecodeRows, {}, {},
+                           width * ExecutionLimits::maximumVerifyRows, {}, {},
                            impl_->decodeArena->batchSlice(DecodeTensor::DraftRopeCos, width),
                            impl_->decodeArena->batchSlice(DecodeTensor::DraftRopeSin, width));
     }
@@ -5044,8 +5049,10 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
 void Runtime::measureDecodeSteps(uint32_t width) {
   constexpr uint64_t firstId = std::numeric_limits<uint64_t>::max() - 120;
   const std::vector<ops::StepRows> steps = impl_->stepCosts->steps(width);
-  const auto answer = static_cast<uint32_t>(steps.size()) * ExecutionLimits::targetVerifyRows;
-  const uint32_t lanePages = StepCosts::lanePages(steps.size());
+  // 每步一个 verify 块，按该路数的宽上限（ops::wideLaneCap）。
+  const uint32_t laneCap = ops::wideLaneCap(width);
+  const auto answer = static_cast<uint32_t>(steps.size()) * laneCap;
+  const uint32_t lanePages = StepCosts::lanePages(steps.size(), laneCap);
   const auto stateLane = [&](uint32_t lane) { return impl_->geometry.target.lanes - 1 - lane; };
   const std::optional<Impl::ForcedStep> forced = impl_->forcedStep;
   std::array<WarmupPages, ExecutionLimits::maximumBatchWidth> pages;
@@ -5124,7 +5131,9 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   // replay follows a lane's end.
   const bool first = !std::exchange(impl_->warmedUp, true);
   const bool checking = first && impl_->stepCosts && impl_->stepCosts->measured(width);
-  const uint32_t lanePages = checking ? StepCosts::lanePages(StepCosts::kReplays) : 1;
+  // 不校验时也要容纳 prompt 与一个完整 verify 块（32 行时超过一页）；宽上限按家族与路数。
+  const uint32_t laneCap = ops::wideLaneCap(width);
+  const uint32_t lanePages = StepCosts::lanePages(checking ? StepCosts::kReplays : 0, laneCap);
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::array<WarmupPages, ExecutionLimits::maximumBatchWidth> pages;
@@ -5137,7 +5146,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       request.prompt = warmupPrompt;
       // The warmup's cycle and the check's replays, each at most a verify
       // block and its anchor.
-      request.maxNewTokens = checking ? (2 + StepCosts::kReplays) * ExecutionLimits::targetVerifyRows : 16;
+      request.maxNewTokens = checking ? (2 + StepCosts::kReplays) * laneCap : 16;
       if (checking) request.flags = RequestIgnoreEndOfSequence;
       beginColdRequest(request, stateLane(lane));
       for (uint32_t page = 0; page < lanePages; ++page) pages[lane].add(5 + lane * lanePages + page, impl_->kvPages.layout().blockPages());
@@ -5293,7 +5302,9 @@ WarmupStepResult Runtime::prepareDecodeBatch(uint32_t width) {
   beginColdRequest(request, impl_->geometry.target.lanes - 1);
   try {
     WarmupPages pages;
-    pages.add(5, impl_->kvPages.layout().blockPages());
+    // prompt 一个 token 加一个完整 verify 块的 KV。
+    for (uint32_t page = 0; page < StepCosts::lanePages(0, impl_->geometry.target.verifyRows); ++page)
+      pages.add(5 + page, impl_->kvPages.layout().blockPages());
     requireRunwayPages(impl_->kvPages, pages, impl_->geometry.target.lanes);
     BatchPlan prefillPlan{.kind = WorkKind::Prefill, .items = {{id, 1}}, .decodeStage = DecodeStage::Regular};
     ModelBatchItem item = warmupItem(id, 0, 1, pages);
@@ -5332,7 +5343,8 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
   try {
     // Deliberately non-contiguous physical ids exercise page-table lookup.
     WarmupPages pages;
-    for (const uint32_t block : {12u, 10u, 11u})
+    // 第四页容纳 prompt 之后的 verify 块（32 行时 64 + 32 + 32 个 token）。
+    for (const uint32_t block : {12u, 10u, 11u, 13u})
       pages.add(block, impl_->kvPages.layout().blockPages());
     requireRunwayPages(impl_->kvPages, pages, impl_->geometry.target.lanes);
     BatchPlan plan{.kind = WorkKind::Prefill,
@@ -5561,7 +5573,7 @@ void RuntimeInstrumentation::forceStepRows(Runtime &runtime, std::optional<uint3
 }
 
 void RuntimeInstrumentation::skipDraft(Runtime &runtime, std::optional<uint32_t> laneRows) {
-  if (laneRows && (!*laneRows || *laneRows > ExecutionLimits::targetVerifyRows))
+  if (laneRows && (!*laneRows || *laneRows > ExecutionLimits::maximumVerifyRows))
     throw std::invalid_argument("a plain step takes 1 to a verify block's rows a lane");
   Runtime::Impl &impl = *runtime.impl_;
   impl.plainRows = laneRows;

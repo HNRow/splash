@@ -60,7 +60,7 @@ using namespace splash::ops;
 using splash::test::chainPath;
 using namespace splash::test;
 
-constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS;
+constexpr uint32_t kRows = SPLASH_QWEN_VERIFY_ROWS;
 constexpr uint32_t kMaxLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
 constexpr uint32_t kHeadDim = 128;
 // The convolution's taps; a state carries the inputs of all but the current
@@ -1037,7 +1037,7 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, LinearInput lay
 // recurrent rows. Both recurrences produce those rows exactly here: a_scale 0
 // makes every decay one, convolution weights only on the query channels'
 // current input make the keys and values zero, and at token t every key
-// head's query input is one on columns 7 t and 127, which the RMS norm and
+// head's query input is one on columns 3 t and 127, which the RMS norm and
 // its scale turn into 1/16 on both. Every recurrent row is then a state
 // column over 16, which is exact for a state of bf16 values that is zero in
 // column 127. The prefill's rows, both decays and the decode's unchanged
@@ -1046,8 +1046,8 @@ void gateMatchesPrefill(MetalBackend &backend, const GdnShape &shape, bool float
   const std::string what = std::string("gate parity vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm" : "") + (order == GdnHeadOrder::Tiled ? " tiled" : "");
   constexpr uint32_t kSharedColumn = kHeadDim - 1;
-  static_assert(7 * (kRows - 1) < kSharedColumn, "each token's own query column");
-  const auto queryColumn = [](uint32_t token) { return 7 * token; };
+  static_assert(3 * (kRows - 1) < kSharedColumn, "each token's own query column");
+  const auto queryColumn = [](uint32_t token) { return 3 * token; };
   const uint32_t keyWidth = shape.keyHeads * kHeadDim;
   const uint32_t valueWidth = shape.valueHeads * kHeadDim;
   const uint64_t stateFloats = uint64_t{valueWidth} * kHeadDim, stateBytes = stateFloats * 4;
@@ -1701,80 +1701,76 @@ void narrowKernelsFoldPathsPastTheirRows(MetalBackend &backend, const GdnShape &
   std::cout << '\n';
 }
 
-// A 16-row chain is two 8-row steps of the same rows with an fp32 state,
-// bit for bit: the first step's rows are the chain's first eight, the step
-// after it, which folds them in and convolves the next eight over their
-// tape, its last eight, on the 8-row kernels against the 16-row ones; and a
-// step after either, folding what each left pending, leaves the same cells,
-// tape and rows.
+// A verify-block chain is equivalent to consecutive 8-row steps of the same
+// rows with an fp32 state, bit for bit. Each narrow step folds the previous
+// rows and convolves the next eight over their tape. A step after either the
+// whole chain or its chunks leaves the same cells, tape and rows.
 void chainHalves(MetalBackend &backend, const GdnShape &shape, bool float32) {
-  const std::string what = std::string("chain halves vh") + std::to_string(shape.valueHeads) +
+  const std::string what = std::string("chain chunks vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm" : " bf16 norm");
-  constexpr uint32_t kHalf = SPLASH_GDN_NARROW_ROWS;
-  static_assert(2 * kHalf == kRows, "a verify block is two chains of the 8-row kernels");
+  constexpr uint32_t kChunk = SPLASH_GDN_NARROW_ROWS;
+  static_assert(kRows % kChunk == 0, "a verify block is whole chains of the 8-row kernels");
   const Cell cell(shape);
-  Fixture whole(backend, shape, kMaxLanes, float32), halves(backend, shape, kMaxLanes, float32);
+  Fixture whole(backend, shape, kMaxLanes, float32), chunks(backend, shape, kMaxLanes, float32);
   const auto copy = [](const MetalBuffer &from, const MetalBuffer &to) {
     std::memcpy(to.contents(), from.contents(), from.sizeBytes());
   };
-  copy(whole.packed, halves.packed);
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) copy(whole.current[lane], halves.current[lane]);
+  copy(whole.packed, chunks.packed);
+  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) copy(whole.current[lane], chunks.current[lane]);
   const uint64_t hiddenRowBytes = uint64_t{shape.valueHeads} * kHeadDim * 2;
   const uint64_t packedRowBytes = uint64_t{shape.packedWidth} * 2;
   decodeStep(backend, whole, cell, whole.blocks);
-  // Each lane's first eight rows, then its next eight as the next step's
-  // first.
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) halves.blocks[lane].rows = kHalf;
-  decodeStep(backend, halves, cell, halves.blocks);
-  std::vector<uint8_t> firstHidden(static_cast<const uint8_t *>(halves.hidden.contents()),
-                                   static_cast<const uint8_t *>(halves.hidden.contents()) + halves.hidden.sizeBytes());
-  const auto requireRows = [&](const Fixture &half, const std::vector<uint8_t> &hidden, uint32_t from,
+  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) chunks.blocks[lane].rows = kChunk;
+  const auto requireRows = [&](const Fixture &chunk, const std::vector<uint8_t> &hidden, uint32_t from,
                                const std::string &which) {
     for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
       require(!std::memcmp(hidden.data() + (uint64_t{lane} * kRows) * hiddenRowBytes,
-                           whole.hiddenRow(lane, from, 0), kHalf * hiddenRowBytes),
+                           whole.hiddenRow(lane, from, 0), kChunk * hiddenRowBytes),
               what + ": the " + which + " step's rows are not the chain's");
       for (uint32_t layer = 0; layer < kLayers; ++layer)
-        for (uint32_t row = 0; row < kHalf; ++row)
-          require(tapeRow(half, half.blocks[lane].tape.stepSlot, layer, row) ==
+        for (uint32_t row = 0; row < kChunk; ++row)
+          require(tapeRow(chunk, chunk.blocks[lane].tape.stepSlot, layer, row) ==
                       tapeRow(whole, whole.blocks[lane].tape.stepSlot, layer, from + row),
                   what + ": the " + which + " step's tape rows are not the chain's");
     }
   };
-  requireRows(halves, firstHidden, 0, "first");
   std::array<uint32_t, kMaxLanes> pending{};
-  pending.fill(kHalf);
-  halves.advance(pending);
-  halves.clear();
-  for (uint32_t layer = 0; layer < kLayers; ++layer)
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
-      std::memmove(const_cast<uint16_t *>(halves.packedRow(layer, lane, 0)), halves.packedRow(layer, lane, kHalf),
-                   kHalf * packedRowBytes);
-  decodeStep(backend, halves, cell, halves.blocks);
-  const std::vector<uint8_t> secondHidden(static_cast<const uint8_t *>(halves.hidden.contents()),
-                                          static_cast<const uint8_t *>(halves.hidden.contents()) +
-                                              halves.hidden.sizeBytes());
-  requireRows(halves, secondHidden, kHalf, "second");
+  for (uint32_t from = 0; from < kRows; from += kChunk) {
+    if (from) {
+      pending.fill(kChunk);
+      chunks.advance(pending);
+      chunks.clear();
+      for (uint32_t layer = 0; layer < kLayers; ++layer)
+        for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
+          std::memmove(const_cast<uint16_t *>(chunks.packedRow(layer, lane, 0)),
+                       chunks.packedRow(layer, lane, from), kChunk * packedRowBytes);
+    }
+    decodeStep(backend, chunks, cell, chunks.blocks);
+    const std::vector<uint8_t> hidden(static_cast<const uint8_t *>(chunks.hidden.contents()),
+                                      static_cast<const uint8_t *>(chunks.hidden.contents()) +
+                                          chunks.hidden.sizeBytes());
+    requireRows(chunks, hidden, from, std::to_string(from / kChunk));
+  }
   // A step after each, of the same new rows.
   pending.fill(kRows);
   whole.advance(pending);
-  pending.fill(kHalf);
-  halves.advance(pending);
-  for (Fixture *fixture : {&whole, &halves}) {
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) fixture->blocks[lane].rows = kHalf;
+  pending.fill(kChunk);
+  chunks.advance(pending);
+  for (Fixture *fixture : {&whole, &chunks}) {
+    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) fixture->blocks[lane].rows = kChunk;
     fixture->clear();
   }
   whole.fillPacked();
-  copy(whole.packed, halves.packed);
+  copy(whole.packed, chunks.packed);
   decodeStep(backend, whole, cell, whole.blocks);
-  decodeStep(backend, halves, cell, halves.blocks);
+  decodeStep(backend, chunks, cell, chunks.blocks);
   for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-    require(!std::memcmp(whole.next[lane].contents(), halves.next[lane].contents(), cell.bytes),
-            what + ": folding the chain's rows left another state than folding its halves'");
-    require(!std::memcmp(whole.hiddenRow(lane, 0, 0), halves.hiddenRow(lane, 0, 0), kHalf * hiddenRowBytes),
-            what + ": the step after the chain differs from the step after its halves");
+    require(!std::memcmp(whole.next[lane].contents(), chunks.next[lane].contents(), cell.bytes),
+            what + ": folding the chain's rows left another state than folding its chunks'");
+    require(!std::memcmp(whole.hiddenRow(lane, 0, 0), chunks.hiddenRow(lane, 0, 0), kChunk * hiddenRowBytes),
+            what + ": the step after the chain differs from the step after its chunks");
   }
-  std::cout << what << ": a 16-row chain is its two 8-row steps bit for bit\n";
+  std::cout << what << ": a verify-block chain is its 8-row steps bit for bit\n";
 }
 
 void rejectsInvalid(MetalBackend &backend) {
@@ -2018,8 +2014,9 @@ void foldMatchesTheNextStep(MetalBackend &backend, const GdnShape &shape, GdnSta
   // branch at every third row: a fold of its path's first rows, for a path
   // of fewer, as many and more, folds the path's rows of the tape, not the
   // step's first.
-  static_assert(kRows == 16, "the tree's rows");
-  const BlockTree branched{{0, 0, 0, 2, 1, 3, 5, 4, 6, 8, 7, 9, 11, 10, 12, 14}};
+  static_assert(kRows == 16 || kRows == 32, "the tree's rows");
+  const BlockTree branched{{0, 0, 0, 2, 1, 3, 5, 4, 6, 8, 7, 9, 11, 10, 12, 14,
+                            13, 15, 17, 16, 18, 20, 19, 21, 23, 22, 24, 26, 25, 27, 29, 28}};
   for (uint32_t row = 0; row < kRows; ++row) static_cast<TreeRow *>(fixture.tree.contents())[row] = branched.node(row);
   CommandGraph tree;
   addStep(tree, fixture.current, fixture.next, {pendingSlot, stepSlot, chainPath(3)});

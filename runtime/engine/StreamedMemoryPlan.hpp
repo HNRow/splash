@@ -67,6 +67,9 @@ struct StreamedMemoryInputs final {
   // The runtime's lanes, whose floors the hot block cache holds at most and
   // whose states the SSD cache's room holds beside active KV.
   uint32_t lanes = model::ExecutionLimits::defaultLanes;
+  // 每 lane 一轮最多验证的行数（ModelCapabilities::verifyRows）：KV 在上下文之后
+  // 为一个解码周期留出 verifyRows - 1 个推测行。
+  uint32_t verifyRows = model::ExecutionLimits::targetVerifyRows;
 };
 
 // The stores the plan streams the parts through, zero for a part that loads

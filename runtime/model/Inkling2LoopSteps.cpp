@@ -27,7 +27,7 @@ constexpr uint32_t kMessages = 4;
 // gate's gated rows in its own of the forget, gain and concatenation rows,
 // fp32 rows of hiddenSize each.
 static_assert(kMixerQueries <= ops::MessageGate::kMaximumGates, "a layer's mixer gates run as one call");
-static_assert(decodeStorageRows(ExecutionLimits::maximumBatchWidth) <= ops::MessageGate::kFusedRows,
+static_assert(decodeStorageRows(ExecutionLimits::maximumBatchWidth, SPLASH_TARGET_VERIFY_ROWS) <= ops::MessageGate::kFusedRows,
               "every decode step runs the fused message gates");
 static_assert(kChunkRows >= kMixerQueries * ops::MessageGate::kFusedRows,
               "a prompt chunk's gated rows hold its fused gates' of their most rows");
@@ -38,7 +38,7 @@ static_assert(kChunkRows * sizeof(float) >=
 template <class T> constexpr uint64_t bytesFor(uint64_t elements) noexcept { return elements * sizeof(T); }
 
 uint32_t stepRows(const QwenTargetGeometry &g, bool decode) {
-  return decode ? decodeStorageRows(g.lanes) : kChunkRows;
+  return decode ? g.storageRows() : kChunkRows;
 }
 
 // Places a prefill chunk's or a decode step's scratch tensors. Persistent
@@ -217,7 +217,7 @@ Inkling2LoopScratch Inkling2LoopSteps::prefillScratch(uint32_t index) const {
 }
 
 Inkling2LoopScratch Inkling2LoopSteps::verifyScratch() const {
-  const uint32_t rows = decodeStorageRows(geometry_.lanes);
+  const uint32_t rows = geometry_.storageRows();
   Inkling2LoopScratch scratch{.planeRows = rows};
   for (const Placed &tensor : decodeTensors_)
     scratch.*tensor.field = backend_.view(decode_, tensor.offset, tensor.rowBytes * rows + tensor.fixedBytes);

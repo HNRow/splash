@@ -15,7 +15,16 @@
 // eight rows on Qwen3.8-27B. A decode cycle's bounds follow it: the KV a
 // lane's block writes past the context (SPLASH_SPECULATIVE_SCRATCH_TOKENS),
 // the KV the engine holds for a lane's cycle and the decode arena's rows.
-#define SPLASH_TARGET_VERIFY_ROWS 16u
+// 32 为 ABI 上限与 lane 自有缓冲的步长（DeepSeek-V4.1 宽 Copy Draft 用满）；各家族实际
+// 每 lane 行数见 QwenHybridLayout::verifyRows，引擎预留、协议上限与解码步行数随之。
+#define SPLASH_TARGET_VERIFY_ROWS 32u
+// 一个解码步全部 lane 的行数上限：decode 线性 tile 最多容纳 128 行（GGUF_STAGED_ROWS），
+// 单 lane 可用到 32 行（宽 Copy Draft），4 lane 起与原先 16 行一致。
+#define SPLASH_MAXIMUM_STEP_ROWS 128u
+// 带 GDN 或 relative attention 的家族（Qwen/Flint/Inkling）的 verify 块上限：其宽 kernel
+// （gdn.metal 的 _r16、relative attention 的 _r16）按 16 行编排 threadgroup 内存。
+// 运行期 lane 宽上限见 ops::wideLaneCap。
+#define SPLASH_QWEN_VERIFY_ROWS 16u
 // The rows of a lane's verify block and of its pending path that the narrow
 // GDN decode kernels hold (kernels/decode/gdn.metal, those without _r16, which
 // hold SPLASH_TARGET_VERIFY_ROWS): a draft's block, a chain or a tree. A step
@@ -27,7 +36,8 @@
 // (QwenTargetDimensions::yarnContextTokens).
 #define SPLASH_MAXIMUM_CONTEXT_TOKENS 1048576u
 // The KV slots past the context a decode cycle writes: a lane's block at the
-// context's last position stores its rows from there, 15 past it.
+// context's last position stores its rows from there, at most 31 past it
+// (a family's verifyRows - 1: 15 for Qwen, 31 for DeepSeek-V4.1).
 #define SPLASH_SPECULATIVE_SCRATCH_TOKENS                                  \
   (SPLASH_TARGET_VERIFY_ROWS - 1u)
 #define SPLASH_MAXIMUM_PHYSICAL_KV_TOKENS                                  \

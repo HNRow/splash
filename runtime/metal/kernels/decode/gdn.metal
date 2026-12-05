@@ -62,7 +62,7 @@ template <uint HeadDim, uint Rows> struct GdnPendingShared {
 // HeadDim values and up to 1.4% faster than with rows padded to HeadDim + 2
 // (0.3% slower in one case of eight), 8-row trees within 1.3% of either.
 template <uint HeadDim, uint Rows> struct GdnDecodeShared {
-  static_assert(Rows % kDecodeSimdgroups == 0 && Rows <= SPLASH_TARGET_VERIFY_ROWS && Rows <= 32,
+  static_assert(Rows % kDecodeSimdgroups == 0 && Rows <= SPLASH_QWEN_VERIFY_ROWS && Rows <= 32,
                 "whole rows a simdgroup, and a lane of the simdgroup a row");
   // The rows each simdgroup holds.
   static constexpr constant uint Passes = Rows / kDecodeSimdgroups;
@@ -636,7 +636,7 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
                            device uchar *tape, device const uint *retained_rows,
                            constant GDNFoldParams &params, uint2 group,
                            uint lane, uint simd_group,
-                           threadgroup GdnPendingShared<HeadDim, SPLASH_TARGET_VERIFY_ROWS> &pending) {
+                           threadgroup GdnPendingShared<HeadDim, SPLASH_QWEN_VERIFY_ROWS> &pending) {
   constexpr uint HeadsPerKey = ValueHeads / KeyHeads;
   constexpr uint KeyWidth = KeyHeads * HeadDim;
   constexpr uint KvWidth = KeyWidth + ValueHeads * HeadDim;
@@ -649,7 +649,7 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
       tape, params.step_tape +
                 ulong(layer) * gdn_tape_layer_bytes(ConvDim, KvWidth, ValueHeads));
   for (uint token = simd_group; token < rows; token += kDecodeSimdgroups)
-    gdn_load_pending<KeyHeads, ValueHeads, HeadDim, SPLASH_TARGET_VERIFY_ROWS>(
+    gdn_load_pending<KeyHeads, ValueHeads, HeadDim, SPLASH_QWEN_VERIFY_ROWS>(
         step, pending, token, splash_path_row(path, token), value_head, lane);
   // The head's v channels, and its key head's q and k channels from the first
   // of the key head's value heads.
@@ -689,7 +689,7 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
       for (uint i = 0; i < 4; ++i)
         values[r][i] = float(state_in[base(value_dim[r]) + i]);
     }
-    gdn_fold_rows<HeadDim, SPLASH_TARGET_VERIFY_ROWS, RowsInFlight>(values, pending, rows, value_dim, lane);
+    gdn_fold_rows<HeadDim, SPLASH_QWEN_VERIFY_ROWS, RowsInFlight>(values, pending, rows, value_dim, lane);
     for (uint r = 0; r < RowsInFlight; ++r)
       if (Exact)
         *reinterpret_cast<device vec<State, 4> *>(reinterpret_cast<device State *>(codes) + base(value_dim[r])) =
@@ -744,19 +744,19 @@ inline void gdn_fold_phase(device const uchar *state, device uchar *fold,
   GDN_DECODE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_GDN_NARROW_ROWS, W, float) \
   GDN_DECODE_KERNEL(Name##_bf16_state, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_GDN_NARROW_ROWS, W, \
                     bfloat) \
-  GDN_DECODE_KERNEL(Name##_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_TARGET_VERIFY_ROWS, W, \
+  GDN_DECODE_KERNEL(Name##_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_QWEN_VERIFY_ROWS, W, \
                     float) \
   GDN_DECODE_KERNEL(Name##_bf16_state_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, \
-                    SPLASH_TARGET_VERIFY_ROWS, W, bfloat)
+                    SPLASH_QWEN_VERIFY_ROWS, W, bfloat)
 #define GDN_DECODE_TABLE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W) \
   GDN_DECODE_TABLE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_GDN_NARROW_ROWS, Layout, \
                           W, float) \
   GDN_DECODE_TABLE_KERNEL(Name##_bf16_state, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, \
                           SPLASH_GDN_NARROW_ROWS, Layout, W, bfloat) \
-  GDN_DECODE_TABLE_KERNEL(Name##_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_TARGET_VERIFY_ROWS, \
+  GDN_DECODE_TABLE_KERNEL(Name##_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, SPLASH_QWEN_VERIFY_ROWS, \
                           Layout, W, float) \
   GDN_DECODE_TABLE_KERNEL(Name##_bf16_state_r16, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, \
-                          SPLASH_TARGET_VERIFY_ROWS, Layout, W, bfloat)
+                          SPLASH_QWEN_VERIFY_ROWS, Layout, W, bfloat)
 
 // Two rows overlap reductions and arithmetic without the register cost of four.
 GDN_DECODE_ENTRY(verify_gdn_fused, 16, 48, 128, 10240, 16640, bfloat)
@@ -785,7 +785,7 @@ GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16_p16512_f32, 16, 48, 128, 10240, 
   kernel void Name(device const uchar *state [[buffer(0)]], device uchar *fold [[buffer(1)]], \
       device uchar *tape [[buffer(2)]], device const uint *retained_rows [[buffer(3)]], \
       constant GDNFoldParams &params [[buffer(4)]], GDN_DECODE_THREADS) { \
-    threadgroup GdnPendingShared<HeadDim, SPLASH_TARGET_VERIFY_ROWS> pending; \
+    threadgroup GdnPendingShared<HeadDim, SPLASH_QWEN_VERIFY_ROWS> pending; \
     gdn_fold_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, 2, State, Exact>( \
         state, fold, tape, retained_rows, params, group, lane, simd_group, pending); \
   }

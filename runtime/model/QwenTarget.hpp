@@ -94,10 +94,10 @@ template <class Layout, class Layer> struct QwenTargetWeights final : QwenTarget
 // (96 rows at five lanes, 128 at seven), and the matrix tile's 16-row
 // fragments: the decode arena's row and target step tensors, and a target's
 // own step scratch (Qwen4Steps).
-[[nodiscard]] constexpr uint32_t decodeStorageRows(uint32_t lanes) noexcept {
-  static_assert(ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH) <= ops::kMaximumStagedRows,
+[[nodiscard]] constexpr uint32_t decodeStorageRows(uint32_t lanes, uint32_t verifyRows) noexcept {
+  static_assert(ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH, SPLASH_TARGET_VERIFY_ROWS) <= ops::kMaximumStagedRows,
                 "the decode tiles hold a decode step of the most lanes");
-  const uint32_t rows = ExecutionLimits::stepRows(lanes);
+  const uint32_t rows = ExecutionLimits::stepRows(lanes, verifyRows);
   return std::max({ops::stagedStorageRows(rows, false), ops::stagedStorageRows(rows, false, true),
                    ops::matrixStorageRows(rows)});
 }
@@ -122,8 +122,12 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   // and a target's own scratch hold, as its start chose them
   // (RuntimeResourcesConfig::lanes).
   uint32_t lanes = ExecutionLimits::defaultLanes;
+  // 家族每 lane 的 verify 行数（ModelCapabilities::verifyRows）。
+  uint32_t verifyRows = SPLASH_QWEN_VERIFY_ROWS;
   // The most rows of its decode steps (ExecutionLimits::stepRows).
-  [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes); }
+  [[nodiscard]] constexpr uint32_t stepRows() const noexcept { return ExecutionLimits::stepRows(lanes, verifyRows); }
+  // Its decode step tensors' storage rows (decodeStorageRows).
+  [[nodiscard]] constexpr uint32_t storageRows() const noexcept { return decodeStorageRows(lanes, verifyRows); }
   // The format of the sparse MoE blocks' routers, which their plans follow
   // (ops::moeRouterFormat).
   uint32_t moeRouterFormat = ops::QuantizedSegment::kFloat32;

@@ -116,11 +116,11 @@ protocol::ProtocolLimits protocolLimitsFor(
   protocol::ProtocolLimits limits;
   limits.maxPromptTokens = maxContext;
   limits.maxLogicalOutputTokens = maxContext;
-  limits.maxTokenBatch = model::ExecutionLimits::maximumStepTokens;
+  // 按家族每 lane 的 verify 行数（ModelCapabilities::verifyRows），加一个终止锚点。
+  limits.maxTokenBatch = capabilities.verifyRows + 1;
   // A mask row at a lane's anchor and after each of its verify rows' tokens.
-  limits.maxSimulationTokens = model::ExecutionLimits::targetVerifyRows;
-  limits.maxMaskWords = model::maskWordsPerToken(capabilities.vocabularySize) *
-                        (model::ExecutionLimits::targetVerifyRows + 1);
+  limits.maxSimulationTokens = capabilities.verifyRows;
+  limits.maxMaskWords = model::maskWordsPerToken(capabilities.vocabularySize) * (capabilities.verifyRows + 1);
   limits.imagePatchPixels = capabilities.imagePatchPixels;
   return limits;
 }

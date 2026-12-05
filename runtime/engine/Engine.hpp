@@ -1179,8 +1179,8 @@ private:
   // The KV a lane's command takes before it runs. A prefill command's KV
   // reaches its first state boundary first; what lies past it follows once
   // that state has its buffers (reserveCaptures).
-  [[nodiscard]] static uint64_t workEndOf(const Request &active, const BatchItem &scheduled,
-                                          bool prefill) noexcept;
+  [[nodiscard]] uint64_t workEndOf(const Request &active, const BatchItem &scheduled,
+                                   bool prefill) const noexcept;
   // Beside a lane of its command that ended, a lane gives that command up in
   // place of its suspension; the next tick plans again either way.
   [[nodiscard]] Prepared yieldLane(Request &lane, uint64_t workEnd,
@@ -1322,9 +1322,9 @@ private:
   [[nodiscard]] std::string memoryShortfall(const Request &request,
                                             const std::optional<ResidentRoom> &room = {}) const;
   // The most prompt tokens KV of `kvTokens` holds a lane alone, with its
-  // first output token: a lane of T tokens takes the KV of T + 15 at its
-  // last step (workEndOf).
-  [[nodiscard]] static uint32_t promptTokensHeld(uint64_t kvTokens) noexcept;
+  // first output token: a lane of T tokens takes the KV of T + verifyRows - 1
+  // at its last step (workEndOf; CommandLimits::verifyRows).
+  [[nodiscard]] uint32_t promptTokensHeld(uint64_t kvTokens) const noexcept;
   // Whether a Resident start's images fit beside its prompt's KV in what a
   // lone request may take (EngineConfig::residentTokensBeside): with none
   // held or encoded, its vision scratch and image buffers, its lane's state

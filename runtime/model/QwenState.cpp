@@ -549,7 +549,7 @@ void QwenStateStorage::swapParity(uint32_t index) {
 void QwenStateStorage::swapDecodeParity(uint32_t index, uint32_t path) {
   Lane &current = lane(index);
   requireAssigned(current);
-  if (!(path & 1) || path >> ExecutionLimits::targetVerifyRows)
+  if (!(path & 1) || uint64_t{path} >> ExecutionLimits::maximumVerifyRows)
     throw std::invalid_argument("a decode step accepts a path of its rows from its anchor's");
   current.metadata.activeParity ^= 1;
   current.metadata.pendingPath = path;

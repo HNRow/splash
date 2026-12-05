@@ -27,7 +27,7 @@ namespace splash::model {
 namespace {
 
 // The most rows of a lane of a decode step, a verify block, and the lanes.
-constexpr uint32_t kVerifyRows = ExecutionLimits::targetVerifyRows;
+constexpr uint32_t kVerifyRows = ExecutionLimits::maximumVerifyRows;
 constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
 // 预填充单层注意力/Engram 瓦片行数：放大至 2048 行（与 kPrefillRows 对齐，每块仅 1 轮），
 // 消除 outputA[0..7]/outputB/queryB 在 1024 行处的半块拆分与重复权重读取，单 8192 行命令再省 ~110 ms 且逐比特等价。

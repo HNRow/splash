@@ -194,7 +194,7 @@ public:
       const std::array<uint32_t, 1> committed{0};
       RelativeAttention::addProjection(graph, {b, b, b}, {b, b, b}, {b, b, b}, SplashKvLayer{}, tables, sequences,
                                        {b, kv::kPageTokens}, layout, variant);
-      RelativeAttention::addPathCommit(graph, layout, layout.pageSlots(), 1, tables, committed, SPLASH_TARGET_VERIFY_ROWS, b);
+      RelativeAttention::addPathCommit(graph, layout, layout.pageSlots(), 1, tables, committed, SPLASH_QWEN_VERIFY_ROWS, b);
     });
   }
   // A layer's q/k norms and RoPE (PagedAttention::addProjection) for norms
@@ -423,7 +423,7 @@ void projections(Golden &golden, const std::string &name, const ExecutionPlans &
       for (uint32_t lanes = SPLASH_DEFAULT_LANES + 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::UpWithGate})
           step.add(planned("lanes " + std::to_string(lanes),
-                           {{c.n, c.k}, lanes * SPLASH_TARGET_VERIFY_ROWS, epilogue}, plans.decodeLinear()));
+                           {{c.n, c.k}, lanes * SPLASH_QWEN_VERIFY_ROWS, epilogue}, plans.decodeLinear()));
       // The decode tiles' plans past a decode step of four lanes of 8, up to their 64 rows.
       for (const uint32_t rows : kWideDecodeRows)
         for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp})
@@ -669,7 +669,7 @@ void narrowMoeSteps() {
     model::forEachFamily([&](const auto &f) {
       if (f.ffnKind != model::QwenFfnKind::SparseMoe) return;
       const MoeShape shape = f.moeBlockShape();
-      for (uint32_t rows = 1; rows <= SPLASH_TARGET_VERIFY_ROWS; ++rows)
+      for (uint32_t rows = 1; rows <= SPLASH_QWEN_VERIFY_ROWS; ++rows)
         for (const StepKind step : {StepKind::Decode, StepKind::Prefill}) {
           const MoePlan plan = plans.moe(shape, QuantizedSegment::kFloat32, rows, step);
           const bool inPlace = rows <= 8 || family >= 10;
@@ -933,7 +933,7 @@ void relativeAttentionPlans(Golden &golden, const std::string &name, const Execu
           for (const uint32_t history : kAttentionHistories)
             prefill.add(planned(variant + " rows " + std::to_string(rows) + " history " + std::to_string(history),
                                 [&] { return relativeChunkPlan(plans, rows, history, layout, v); }));
-        for (const uint32_t cap : {uint32_t{SPLASH_DRAFT_QUERY_ROWS}, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
+        for (const uint32_t cap : {uint32_t{SPLASH_DRAFT_QUERY_ROWS}, uint32_t{SPLASH_QWEN_VERIFY_ROWS}})
           for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
             for (const uint32_t history : kAttentionHistories) {
               const std::vector<uint32_t> each = verifyHistories(lanes, history);
@@ -1327,7 +1327,7 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
 // runway its start measures them on. Adds each class that holds a change,
 // and each start whose runway does not hold them, to `misses`.
 void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
-  constexpr uint32_t most = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint32_t most = SPLASH_MAXIMUM_STEP_ROWS;
   const auto check = [&](const std::string &what, std::span<const uint32_t> classes, const auto &select) {
     for (size_t i = 0; i < classes.size(); ++i) {
       const uint32_t last = i + 1 < classes.size() ? classes[i + 1] - 1 : most;
@@ -1382,7 +1382,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
     };
   };
   const auto attentionTilesHold = [&](const std::string &at, std::span<const uint32_t> classes, uint32_t lanes) {
-    for (const uint32_t cap : {kNarrowLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
+    for (const uint32_t cap : {kNarrowLaneRows, uint32_t{SPLASH_QWEN_VERIFY_ROWS}})
       check("relative attention tile" + at + " cap " + std::to_string(cap), classes, attentionTile(lanes, cap));
   };
   for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes)
@@ -1466,7 +1466,7 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
       }
     }
     for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
-      const uint32_t stepRows = lanes * SPLASH_TARGET_VERIFY_ROWS;
+      const uint32_t stepRows = lanes * SPLASH_QWEN_VERIFY_ROWS;
       const LinearScratchSize bound = plans.decodeLinear().scratchSize(shape, stepRows);
       for (uint32_t rows = 1; rows <= stepRows; ++rows) {
         const LinearScratchSize &need = needs[rows];

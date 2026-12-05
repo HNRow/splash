@@ -39,6 +39,8 @@ struct CommandLimits final {
                                  // lane's parts (ExecutionLimits::prefillTokenBudget), else every lane
   uint32_t lanes = SPLASH_DEFAULT_LANES;  // the most requests the runtime runs at once, the lanes its start chose
                                  // and its arenas hold (QwenTargetGeometry::lanes)
+  uint32_t verifyRows = SPLASH_QWEN_VERIFY_ROWS;  // 每 lane 一轮最多验证的行数（ModelCapabilities::verifyRows）：
+                                 // 引擎为一个解码周期预留的 KV 行
   uint32_t indexPageLanes = 0;   // lanes of one prefill command whose history may hold Index pages while it runs:
                                  // 1 with the readers (KvHistoryStream), 0 for K/V that does not spill
   bool streamsWeights = false;   // the target's weights stream from the SSD (ExpertStore): its commands run in

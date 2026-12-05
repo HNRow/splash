@@ -32,7 +32,7 @@ constexpr std::array draftShapes{
     DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128}};
 constexpr MoeShape routedShape{2048, 256, 8, 512};
 // A decode step's most rows: the most lanes of a verify block's most.
-constexpr uint32_t kStepRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+constexpr uint32_t kStepRows = SPLASH_MAXIMUM_STEP_ROWS;
 // A MoE target of F32 routers.
 constexpr uint32_t kRouterFormat = QuantizedSegment::kFloat32;
 constexpr std::array moeShapes{
@@ -474,7 +474,7 @@ void workspaceBounds() {
   // each of 256 experts, and two of the shared expert's), whose grouped rows
   // are the 576 routes' and, where the passes' matmuls read, the 31 rows a
   // last tile's may read past its live rows.
-  const auto moe = plans.moeWorkspace(routedShape, kRouterFormat, 4 * SPLASH_TARGET_VERIFY_ROWS, StepKind::Decode);
+  const auto moe = plans.moeWorkspace(routedShape, kRouterFormat, 4 * SPLASH_QWEN_VERIFY_ROWS, StepKind::Decode);
   require(moe.groupedInputBytes == 607 * 2048 * 2 && moe.expertOutputBytes == 576 * 2048 * 2 &&
               moe.expertIntermediateBytes == 607 * 512 * 2 && moe.groupedRoutesBytes == 576 * 4 &&
               moe.tileDescriptorsBytes == 274 * 12 && moe.tileCountBytes == 80 && moe.expertSlotsBytes == 1024,

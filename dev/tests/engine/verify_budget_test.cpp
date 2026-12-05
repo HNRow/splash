@@ -822,9 +822,13 @@ void laneChancesBound() {
   require(VerifyBudget::laneChances(std::vector<float>{0.9F, 0.5F, 0.2F}, std::vector<float>{0.8F, 0.6F},
                                     kBlock - 1) == std::vector<float>{0.9F, 0.8F, 0.6F, 0.5F, 0.2F},
           "a lane's chances did not merge its tree's and its lookup's");
-  require(VerifyBudget::laneChances(std::vector<float>(kBlock, 0.5F), std::vector<float>(kBlock, 0.7F), kBlock)
-                  .size() == kBlock - 1,
-          "a lane's chances ran past a block's rows");
+  // 宽上限随家族：DS41 为 ABI 上限 32 行，其余家族 16 行；lane 的 chances 不超过当前上限减锚点。
+  for (const uint32_t cap : {SPLASH_TARGET_VERIFY_ROWS, SPLASH_QWEN_VERIFY_ROWS}) {
+    splash::ops::setWideLaneCap(cap);
+    require(VerifyBudget::laneChances(std::vector<float>(kBlock, 0.5F), std::vector<float>(kBlock, 0.7F), kBlock)
+                    .size() == cap - 1,
+            "a lane's chances ran past a block's rows");
+  }
   const std::vector<std::vector<float>> last{
       VerifyBudget::laneChances(std::vector<float>(kBlock - 1, 0.9F), std::vector<float>{}, 1)};
   const StepCosts flat = measuredTable(kClasses, 64, false, [](uint32_t, const StepCosts::Point &) { return 1.0; });

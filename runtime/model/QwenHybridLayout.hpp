@@ -398,6 +398,9 @@ struct QwenHybridLayout : QwenTargetDimensions {
   // The vision tower of the family's models, which an installation loads
   // unless it serves text only.
   static constexpr ops::VisionTower visionTower = ops::VisionTower::Qwen;
+  // 每 lane 一轮最多验证的行数：GDN / relative attention 的宽 kernel 按 16 行编排；
+  // DeepSeek-V4.1 无二者，用满 ABI 的 SPLASH_TARGET_VERIFY_ROWS（宽 Copy Draft）。
+  static constexpr uint32_t verifyRows = SPLASH_QWEN_VERIFY_ROWS;
 
   // The family's name, as the installer pairs its draft (install/families.py).
   std::string_view family;

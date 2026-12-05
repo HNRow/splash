@@ -52,7 +52,9 @@ public:
   static constexpr uint32_t kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   // The narrow lane cap, a draft's block, and the wide one, a verify block.
   static constexpr uint32_t kNarrowCap = ops::kNarrowLaneRows;
-  static constexpr uint32_t kWideCap = SPLASH_TARGET_VERIFY_ROWS;
+  // 宽上限随家族与路数而定（ops::wideLaneCap）。
+  // 未设定家族时（含单元测试）的默认宽上限：带 GDN / relative attention 的家族之值。
+  static constexpr uint32_t kWideCap = SPLASH_QWEN_VERIFY_ROWS;
   // A point's cost is the median of three replays of its step, each from the
   // lanes' prompts anew: one replay that another app's rendering slowed
   // cannot move it. Qwen3.6-35B-A3B's consecutive cycles at one step differ
@@ -140,7 +142,8 @@ public:
   // The KV pages of a lane of a measurement of `points` points
   // (Runtime::measureDecodeSteps), or of a level check's kReplays steps:
   // its prompt's token, a verify block a point and one more.
-  static uint32_t lanePages(size_t points);
+  // laneCap：该路数下每 lane 一步最多推进的行数（ops::wideLaneCap(lanes)）。
+  static uint32_t lanePages(size_t points, uint32_t laneCap);
   // Throws where the measurement of a lane count up to `lanes`, its lanes laid
   // from page `first`, runs past the `runway` pages it is measured on.
   void requireRunway(uint32_t first, uint32_t runway, uint32_t lanes) const;

@@ -150,7 +150,7 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
   // block's rows: one tile of the single pass each.
   if (decode)
     for (const kv::ChunkedPrefillParams &chunk : sequences)
-      if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_TARGET_VERIFY_ROWS)
+      if (chunk.chunk_tokens != sequences.front().chunk_tokens || chunk.chunk_tokens > SPLASH_QWEN_VERIFY_ROWS)
         throw std::invalid_argument("a decode step's lanes share a lane cap of at most a verify block's rows");
   if (decode && !calibration.cores)
     throw std::invalid_argument("a decode step's splits fill a device's cores: a calibration of none");
@@ -184,9 +184,9 @@ RelativeAttentionPlan RelativeAttention::plan(std::span<const kv::ChunkedPrefill
     const bool wide = sequences.front().chunk_tokens > kv::kAttentionTileRows;
     const uint32_t cap = sequences.front().chunk_tokens;
     const uint32_t mostRows = laneRows && laneRows < cap ? laneRows : cap;
-    const uint32_t tileRows = wide ? SPLASH_TARGET_VERIFY_ROWS : decodeTileRows(mostRows);
+    const uint32_t tileRows = wide ? SPLASH_QWEN_VERIFY_ROWS : decodeTileRows(mostRows);
     const bool bounded =
-        (wide ? SPLASH_TARGET_VERIFY_ROWS : kv::kAttentionTileRows) * kGroup <= calibration.boundedRescaleRows;
+        (wide ? SPLASH_QWEN_VERIFY_ROWS : kv::kAttentionTileRows) * kGroup <= calibration.boundedRescaleRows;
     plan.decodeLaneRows_ = wide ? cap : mostRows;
     plan.decodePipeline_ = "relative_attention_" + format + "_decode" +
                            (tileRows == kv::kAttentionTileRows ? std::string() : "_r" + std::to_string(tileRows)) +
@@ -219,7 +219,7 @@ uint32_t RelativeAttention::decodeSplits(uint64_t pages, uint32_t laneCap, uint3
                                          const AttentionCalibration &calibration) {
   const uint64_t most = decodeMostSplits(laneCap, lanes, calibration);
   const uint64_t fewest = std::min<uint64_t>(
-      std::clamp<uint64_t>(pages, 1, laneAloneSplits(SPLASH_TARGET_VERIFY_ROWS, calibration.cores)), most);
+      std::clamp<uint64_t>(pages, 1, laneAloneSplits(SPLASH_QWEN_VERIFY_ROWS, calibration.cores)), most);
   const uint64_t splits =
       std::clamp<uint64_t>((pages * calibration.cores + kDecodeCorePages - 1) / kDecodeCorePages, fewest, most);
   const uint64_t perSplit = std::max<uint64_t>((pages + splits - 1) / splits, 1);

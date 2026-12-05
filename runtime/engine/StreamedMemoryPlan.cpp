@@ -24,8 +24,9 @@ constexpr uint32_t kSpillWindowPages = 64;
 
 uint64_t pagesOf(uint64_t tokens) noexcept { return (tokens + kv::kPageTokens - 1) / kv::kPageTokens; }
 
-// The KV of a context of `tokens` tokens holds its speculative rows too.
-uint64_t kvTokens(uint64_t tokens) noexcept { return tokens + model::ExecutionLimits::speculativeScratchTokens; }
+// The KV of a context of `tokens` tokens holds its speculative rows too: a
+// lane's verify block's past its last position (StreamedMemoryInputs::verifyRows).
+uint64_t kvTokens(const StreamedMemoryInputs &in, uint64_t tokens) noexcept { return tokens + in.verifyRows - 1; }
 
 // `pages` pages of `pageBytes` bytes in whole extents of whichever size a
 // pool of `layout` takes (kv::Layout::mostOverExtents): the plan is made
@@ -95,10 +96,10 @@ struct SpillFloors final {
   uint64_t indexRunwayBytes = 0;
 
   [[nodiscard]] uint64_t stagingBytes(uint64_t tokens, uint32_t buffers) const {
-    return buffers * extentsBytes(in.kvLayout, pagesOf(kvTokens(tokens)), in.kvLayout.bytesPerLayerPage());
+    return buffers * extentsBytes(in.kvLayout, pagesOf(kvTokens(in, tokens)), in.kvLayout.bytesPerLayerPage());
   }
   [[nodiscard]] uint64_t bytes(uint64_t tokens, uint32_t buffers) const {
-    return geometry.spillFloorBytes(kvTokens(tokens)) + kvTokens(tokens) * model::kLookupIndexTokenBytes +
+    return geometry.spillFloorBytes(kvTokens(in, tokens)) + kvTokens(in, tokens) * model::kLookupIndexTokenBytes +
            indexRunwayBytes + readerTableBytes(in, hotFloorBytes, buffers) +
            std::max(stagingBytes(tokens, buffers), hotFloorBytes);
   }
@@ -265,7 +266,7 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
     const uint64_t requested = in.requestedContextTokens;
     const uint64_t tokens = !requested ? cap : spill.enabled ? std::min(cap, requested) : requested;
     const uint32_t floorBlocks = kvWindowFloorBlocks(layout, streaming ? in.groupPages : 0);
-    const uint64_t pages = kvBlockPages(layout, pagesOf(kvTokens(tokens)), floorBlocks);
+    const uint64_t pages = kvBlockPages(layout, pagesOf(kvTokens(in, tokens)), floorBlocks);
     uint64_t budget = pages;
     while (kvCapacityPagesFor(layout, budget) < pages) ++budget;
     return budget;

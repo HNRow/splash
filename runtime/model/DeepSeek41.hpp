@@ -78,6 +78,7 @@ struct DeepSeek41Layout final : QwenHybridLayout {
   static constexpr std::string_view ggufArchitecture = "deepseek41";
   static constexpr bool loadsSafetensors = true;
   static constexpr ops::VisionTower visionTower = ops::VisionTower::DeepSeek41;
+  static constexpr uint32_t verifyRows = SPLASH_TARGET_VERIFY_ROWS;
   // DeepSeek-V4.1 图像占位符词元 ID（<｜deepseek_image｜>），用于 Engram 屏蔽与视觉路由。
   static constexpr uint32_t kImageTokenId = 129264u;
 

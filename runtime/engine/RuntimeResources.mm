@@ -880,7 +880,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
          .activeLimitBytes = activeLimitBytes,
          .cachedStateBytes = stateBytes,
          .groupPages = groupPages,
-         .lanes = lanes});
+         .lanes = lanes,
+         .verifyRows = config.model.capabilities.verifyRows});
   };
   // The plan of the parts as configured, which sizes their stores.
   const auto sizingPlan = [&](uint64_t stagingBytes) {
@@ -1103,7 +1104,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     const uint32_t commandPages = loadOptions.expertMemoryBytes ? groupPages : 0;
     ModelMemoryProfile modelProfile{
         loaded.name(), loaded.maximumContextTokens(), loaded.targetKvLayout(config.kvFormat), footprint,
-        config.stateFormat, streamed.plan ? streamed.plan->spill : KvSpillPlan{}, commandPages};
+        config.stateFormat, streamed.plan ? streamed.plan->spill : KvSpillPlan{}, commandPages,
+        config.model.capabilities.verifyRows};
     EngineMemoryPlanResult result = evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
     if (streamed.plan || !result.plan)
       return result;

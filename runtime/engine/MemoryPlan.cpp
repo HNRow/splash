@@ -381,7 +381,7 @@ uint64_t EngineMemoryPlan::residentTokensBeside(uint64_t besideBytes) const noex
       kvPagesWithin(layout, saturatingSubtract(breakdown_.dynamicBudgetBytes, beside + besideBytes), floorBlocks, 1),
       std::numeric_limits<uint32_t>::max());
   return saturatingSubtract(uint64_t{kv::kPageTokens} * kvPageBlocks(layout, kvCapacityPagesFor(layout, pages), floorBlocks),
-                            model::ExecutionLimits::speculativeScratchTokens);
+                            model_.verifyRows - 1);
 }
 
 uint32_t EngineMemoryPlan::noteConcurrentRequests(uint32_t servedTokens) noexcept {
@@ -538,7 +538,7 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
       .window = model.maximumContextTokens,
       .resident = static_cast<uint32_t>(std::min<uint64_t>(
           model.maximumContextTokens,
-          saturatingSubtract(breakdown.kvCapacityTokens, model::ExecutionLimits::speculativeScratchTokens))),
+          saturatingSubtract(breakdown.kvCapacityTokens, model.verifyRows - 1))),
       .spilled = spill.memoryTokens,
       .disk = spill.diskTokens};
   if (!breakdown.kvExtentPages ||

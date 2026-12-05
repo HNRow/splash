@@ -37,7 +37,7 @@ constexpr uint32_t blockCount(uint64_t position, uint32_t rows) noexcept {
 constexpr uint64_t chunkBlockBytes(const QwenTargetGeometry &g) noexcept {
   return (kChunkRows / BLOCK_INDEXER_BLOCK + g.lanes) * sizeof(BlockIndexerBlock);
 }
-constexpr uint32_t kBlockRows = ExecutionLimits::targetVerifyRows;
+constexpr uint32_t kBlockRows = SPLASH_QWEN_VERIFY_ROWS;
 constexpr uint64_t kLaneBlockBytes =
     (kBlockRows + BLOCK_INDEXER_BLOCK - 1) / BLOCK_INDEXER_BLOCK * sizeof(BlockIndexerBlock);
 
@@ -74,7 +74,7 @@ uint32_t prefillScoreRows(const QwenTargetGeometry &g) {
 // entries, though a tree row alone may list more than its top blocks and one
 // (512 and three slot blocks at depth 4 on Qwen3.8-Flash-Next).
 constexpr uint32_t kTileRows = SPLASH_ATTENTION_TILE_ROWS;
-constexpr uint32_t kSlotBlocks = (SPLASH_TARGET_VERIFY_ROWS + 2 * BLOCK_INDEXER_BLOCK - 2) / BLOCK_INDEXER_BLOCK;
+constexpr uint32_t kSlotBlocks = (SPLASH_QWEN_VERIFY_ROWS + 2 * BLOCK_INDEXER_BLOCK - 2) / BLOCK_INDEXER_BLOCK;
 static_assert(kSlotBlocks <= kTileRows, "a tile's list holds its lane's slot blocks beside its rows' top blocks");
 uint32_t listStride(const QwenTargetGeometry &g) { return kTileRows * (g.indexerTopBlocks + 1); }
 
@@ -163,7 +163,7 @@ Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks
   for (const Tensor &tensor : tensors(g, pleRowBytes, false))
     result.prefillBlocks += alignUp(bytesOf(tensor, kChunkRows)) * (tensor.carried ? chunks : 1);
   result.prefillBytes = result.prefillBlocks + alignUp(chunkBlockBytes(g)) * chunks;
-  for (const Tensor &tensor : tensors(g, pleRowBytes, true)) result.decodeBlocks += alignUp(bytesOf(tensor, decodeStorageRows(g.lanes)));
+  for (const Tensor &tensor : tensors(g, pleRowBytes, true)) result.decodeBlocks += alignUp(bytesOf(tensor, g.storageRows()));
   result.decodePrior = result.decodeBlocks + alignUp(g.lanes * kLaneBlockBytes);
   result.decodeBytes = result.decodePrior + alignUp(bytesFor<uint32_t>(g.lanes * priorCount(g)));
   return result;
@@ -214,11 +214,11 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
   cursor = 0;
   for (const Tensor &tensor : tensors(geometry_, pleRowBytes_, true)) {
     decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, cursor});
-    cursor += alignUp(bytesOf(tensor, decodeStorageRows(geometry_.lanes)));
+    cursor += alignUp(bytesOf(tensor, geometry_.storageRows()));
   }
   // The rows the MoE adds a block's output to.
   for (const metal::MetalBuffer &zeros :
-       {prefillScratch(0).zeros, verifyScratch(decodeStorageRows(geometry_.lanes)).zeros})
+       {prefillScratch(0).zeros, verifyScratch(geometry_.storageRows()).zeros})
     std::memset(zeros.contents(), 0, zeros.sizeBytes());
 }
 
@@ -312,7 +312,7 @@ void Qwen4Steps::readAhead(std::span<const QwenTargetPrefillChunk> chunks) {
 }
 
 Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
-  if (!rows || rows > decodeStorageRows(geometry_.lanes)) throw std::out_of_range("Qwen3.8-Flash-Next verify rows");
+  if (!rows || rows > geometry_.storageRows()) throw std::out_of_range("Qwen3.8-Flash-Next verify rows");
   Qwen4Scratch scratch{.scoreRows = geometry_.stepRows(),
                        .scoreStride = scoreStride(geometry_),
                        .maskWords = maskWords(geometry_),

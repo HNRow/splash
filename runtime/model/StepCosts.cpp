@@ -89,7 +89,7 @@ StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, u
     // where they hold less (the tables of more lanes than a runtime of few
     // runs, whose steps hold its most rows), where the wide cap's point is
     // measured too.
-    const uint32_t most = std::min(lanes * kWideCap, mostRows), narrow = std::min(lanes * kNarrowCap, most);
+    const uint32_t most = std::min(lanes * ops::wideLaneCap(lanes), mostRows), narrow = std::min(lanes * kNarrowCap, most);
     if (most <= lanes)
       throw std::invalid_argument("a step's most rows hold nothing past its lanes' anchors");
     // A class starts where the kernels change and where the cap does.
@@ -105,7 +105,7 @@ StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, u
       // beats it wherever a lane's best row has a chance of a few percent.
       if (first > lastRow || lastRow == lanes)
         continue;
-      const uint32_t cap = lastRow <= narrow ? kNarrowCap : kWideCap;
+      const uint32_t cap = lastRow <= narrow ? kNarrowCap : ops::wideLaneCap(lanes);
       if (rising && first < lastRow) {
         points.push_back({.first = first, .last = first, .cap = cap});
         points.push_back({.first = first + 1, .last = lastRow, .cap = cap, .rises = true});
@@ -118,7 +118,7 @@ StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, u
     // cap's point there.
     const auto atNarrow = std::ranges::find(points, narrow, &Point::last);
     if (lanes > 1 && atNarrow != points.end())
-      points.insert(atNarrow + 1, {.first = narrow, .last = narrow, .cap = kWideCap});
+      points.insert(atNarrow + 1, {.first = narrow, .last = narrow, .cap = ops::wideLaneCap(lanes)});
   }
 }
 
@@ -143,14 +143,14 @@ std::vector<ops::StepRows> StepCosts::steps(uint32_t lanes) const {
   return steps;
 }
 
-uint32_t StepCosts::lanePages(size_t points) {
-  return static_cast<uint32_t>((1 + (points + 1) * kWideCap + SPLASH_TARGET_KV_BLOCK_TOKENS - 1) /
+uint32_t StepCosts::lanePages(size_t points, uint32_t laneCap) {
+  return static_cast<uint32_t>((1 + (points + 1) * laneCap + SPLASH_TARGET_KV_BLOCK_TOKENS - 1) /
                                SPLASH_TARGET_KV_BLOCK_TOKENS);
 }
 
 void StepCosts::requireRunway(uint32_t first, uint32_t runway, uint32_t lanes) const {
   for (uint32_t count = 1; count <= lanes; ++count)
-    if (first + count * lanePages(table(count).size()) > runway)
+    if (first + count * lanePages(table(count).size(), ops::wideLaneCap(count)) > runway)
       throw std::logic_error("a lane count's step costs take more pages than the startup runway");
 }
 
@@ -233,7 +233,9 @@ ops::StepRows StepCosts::block(std::span<const uint32_t> holds) {
 }
 
 ops::StepRows StepCosts::forced(uint32_t lanes, uint32_t rows, std::optional<uint32_t> laneCap) {
-  const uint32_t clamped = std::clamp(rows, lanes, lanes * laneCap.value_or(kWideCap));
+  // 单步总行数不超过 decode tile 的上限（宽 lane 时 lanes × cap 可超过 128）。
+  const uint32_t clamped =
+      std::clamp(rows, lanes, std::min<uint32_t>(lanes * laneCap.value_or(ops::wideLaneCap(lanes)), SPLASH_MAXIMUM_STEP_ROWS));
   return {lanes, clamped, laneCap.value_or(ops::verifyLaneCap(clamped, lanes))};
 }
 
@@ -253,9 +255,9 @@ double StepCosts::price(uint32_t lanes, uint32_t rows, uint32_t cap) const {
   const auto atNarrow = [&](uint32_t c) {
     return std::ranges::find_if(points, [&](const Point &p) { return p.last == narrow && p.cap == c; });
   };
-  const double wider = atNarrow(kWideCap) == points.end()
+  const double wider = atNarrow(ops::wideLaneCap(lanes)) == points.end()
                            ? 0.0
-                           : std::max(atNarrow(kWideCap)->milliseconds - atNarrow(kNarrowCap)->milliseconds, 0.0);
+                           : std::max(atNarrow(ops::wideLaneCap(lanes))->milliseconds - atNarrow(kNarrowCap)->milliseconds, 0.0);
   // The anchors alone, a class no table measures, cost at most the lowest
   // point.
   if (rows <= lanes)
@@ -305,12 +307,12 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
     const uint32_t rows = std::min(lanes - 1 + uint32_t(block.expected.size()), points.back().last);
     return {.step = {lanes, rows, kNarrowCap}, .expected = block.expected[rows - lanes]};
   }
-  const Pool pool = poolOf(chances, kWideCap, contexts);
+  const Pool pool = poolOf(chances, ops::wideLaneCap(lanes), contexts);
   // The most rows the lanes' chances fill.
   const auto bound = static_cast<uint32_t>(lanes - 1 + pool.expected.size());
   // A step of `rows` rows takes the wide cap where a lane of it holds more
   // than a draft's block.
-  const auto capOf = [&](uint32_t rows) { return pool.widest[rows - lanes] > kNarrowCap ? kWideCap : kNarrowCap; };
+  const auto capOf = [&](uint32_t rows) { return pool.widest[rows - lanes] > kNarrowCap ? ops::wideLaneCap(lanes) : kNarrowCap; };
   // Every step the chances fill, at its price and its passes over history.
   Choice best{.step = {lanes, lanes, kNarrowCap},
               .expected = double(lanes),

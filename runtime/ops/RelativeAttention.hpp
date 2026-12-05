@@ -175,7 +175,7 @@ public:
   // the paged tile's 24 (one lane, 1K and 8K tokens, 20-core M5 Pro), and a
   // lane of 1 or 2 rows 21-33% less over a full layer's 512 to 8K tokens (one
   // and four lanes, 10-core M4).
-  static constexpr std::array<uint32_t, 4> kDecodeTileRows{2, 5, kv::kAttentionTileRows, SPLASH_TARGET_VERIFY_ROWS};
+  static constexpr std::array<uint32_t, 4> kDecodeTileRows{2, 5, kv::kAttentionTileRows, SPLASH_QWEN_VERIFY_ROWS};
   [[nodiscard]] static constexpr uint32_t decodeTileRows(uint32_t laneRows) {
     for (const uint32_t rows : kDecodeTileRows)
       if (laneRows <= rows) return rows;

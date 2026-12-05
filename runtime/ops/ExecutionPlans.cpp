@@ -187,7 +187,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                          kernels.messageGates ? MessageGate::groupRows(rows) : 0u,
                          kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
                          kernels.relativeAttention
-                             ? RelativeAttention::decodeTileRows(StepRows{lanes, rows, SPLASH_TARGET_VERIFY_ROWS})
+                             ? RelativeAttention::decodeTileRows(StepRows{lanes, rows, SPLASH_QWEN_VERIFY_ROWS})
                              : 0u};
     if (first.empty() || key != last) first.push_back(rows);
     last = key;

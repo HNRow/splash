@@ -655,7 +655,7 @@ double checkTreeRows(const Case &data, const Staging &staging, std::span<const T
   return largest;
 }
 
-// A verify of lanes whose blocks of two tiles' rows are trees, each row
+// A verify of lanes whose blocks of whole attention tiles are trees, each row
 // against treeReference: a chain, a lookup branch off the draft's third row
 // that runs through the second tile, two children a row, and a random tree,
 // so that rows of the second tile attend ancestors of the first, whose K/V
@@ -663,8 +663,8 @@ double checkTreeRows(const Case &data, const Staging &staging, std::span<const T
 // are bit for bit those of the same block attended causally.
 void checkTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queries, ops::AttentionVariant variant,
                      std::span<const uint32_t> histories) {
-  constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS;
-  static_assert(kRows == 2 * kv::kAttentionTileRows, "a block of two tiles");
+  constexpr uint32_t kRows = SPLASH_QWEN_VERIFY_ROWS;
+  static_assert(kRows % kv::kAttentionTileRows == 0, "a block of whole tiles");
   std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
   std::copy(histories.begin(), histories.end(), lanes.begin());
   const auto count = uint32_t(histories.size());
@@ -717,7 +717,7 @@ void checkTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Q
 void checkRaggedTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                            ops::AttentionVariant variant,
                            const std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> &histories) {
-  constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS, kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
+  constexpr uint32_t kRows = SPLASH_QWEN_VERIFY_ROWS, kLanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   constexpr std::array<uint32_t, kLanes> kBlockRows{16, 5, 9, 12, 11, 1, 3, 7};
   const Case data = makeCase(backend, format, int8Queries, variant, kLanes, kRows, histories);
   const Staging staging = stage(backend, data, 0, kRows, kPageTokens);

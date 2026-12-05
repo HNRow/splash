@@ -56,7 +56,7 @@ constexpr uint32_t kLanes = ExecutionLimits::maximumBatchWidth;
 // A lane's rows of a decode step's buffers: its block's, the rest unused.
 constexpr uint32_t kLaneRows = ExecutionLimits::draftQueryRows;
 // A commit's most rows: the target's step's, a verify block a lane at most.
-constexpr uint32_t kCommitRows = kLanes * ExecutionLimits::targetVerifyRows;
+constexpr uint32_t kCommitRows = kLanes * ExecutionLimits::maximumVerifyRows;
 constexpr uint32_t kLatent = LATENT_ATTENTION_DIM;
 
 template <class T> T *contents(const metal::MetalBuffer &buffer) { return static_cast<T *>(buffer.contents()); }

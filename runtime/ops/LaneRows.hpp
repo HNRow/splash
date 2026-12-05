@@ -3,6 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/VerifyTree.h"
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -38,8 +39,24 @@ static_assert(kNarrowLaneRows == SPLASH_DRAFT_QUERY_ROWS && kNarrowLaneRows <= S
 // verify block's most. A forced step's cap, and --verify-rows all's; a
 // cycle's own step takes the wide cap below it too where its allocation gives
 // a lane more than the narrow cap (model::StepCosts::choose).
-[[nodiscard]] constexpr uint32_t verifyLaneCap(uint32_t rows, uint32_t lanes) noexcept {
-  return rows <= uint64_t{kNarrowLaneRows} * lanes ? kNarrowLaneRows : SPLASH_TARGET_VERIFY_ROWS;
+// 运行期宽 lane 上限：DeepSeek-V4.1 用满 SPLASH_TARGET_VERIFY_ROWS（宽 Copy Draft，长复制链一周期
+// 最多接受 31 个 token），其余家族受 GDN / relative attention 宽 kernel 所限为 SPLASH_QWEN_VERIFY_ROWS。
+// 模型创建时设定（Runtime::Impl）。
+// ponytail: 进程级全局，一个进程只跑一个模型；同进程多模型时改为随 Runtime 传递。
+inline std::atomic<uint32_t> gWideLaneCap{SPLASH_QWEN_VERIFY_ROWS};
+// `lanes` 路时的宽上限：DS41 每 lane 按 laneCap 定距排布（deepSeek41LaneStride），一步占 lanes × laneCap 行，
+// 不得超过 SPLASH_MAXIMUM_STEP_ROWS；超出时退回 SPLASH_QWEN_VERIFY_ROWS（8 × 16 = 128）。
+[[nodiscard]] inline uint32_t wideLaneCap(uint32_t lanes = 1) noexcept {
+  const uint32_t cap = gWideLaneCap.load(std::memory_order_relaxed);
+  return uint64_t{lanes} * cap > SPLASH_MAXIMUM_STEP_ROWS ? SPLASH_QWEN_VERIFY_ROWS : cap;
+}
+inline void setWideLaneCap(uint32_t cap) {
+  if (cap <= kNarrowLaneRows || cap > SPLASH_TARGET_VERIFY_ROWS) throw std::invalid_argument("invalid wide lane cap");
+  gWideLaneCap.store(cap, std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline uint32_t verifyLaneCap(uint32_t rows, uint32_t lanes) noexcept {
+  return rows <= uint64_t{kNarrowLaneRows} * lanes ? kNarrowLaneRows : wideLaneCap(lanes);
 }
 
 // Lane rows as a proposer writes them on the device for the kernels after it
@@ -62,7 +79,8 @@ struct StepRows final {
 inline void requireStepRows(const StepRows &step) {
   if (!step.lanes || step.lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !step.laneCap ||
       step.laneCap > SPLASH_TARGET_VERIFY_ROWS || step.rows < step.lanes ||
-      step.rows > uint64_t{step.lanes} * step.laneCap)
+      step.rows > uint64_t{step.lanes} * step.laneCap ||
+      uint64_t{step.lanes} * step.laneCap > SPLASH_MAXIMUM_STEP_ROWS)
     throw std::invalid_argument("invalid decode step rows");
 }
 

@@ -555,6 +555,8 @@ struct ModelCapabilities final {
   // The side of the square pixel patches of an image's grid (ImageSpan): its
   // vision tower's (ops::VisionLayout::patchSize).
   uint32_t imagePatchPixels = ops::kImagePatchPixels;
+  // 每 lane 一轮最多验证的行数（QwenHybridLayout::verifyRows）：协议的 token batch 与掩码行数随它。
+  uint32_t verifyRows = SPLASH_QWEN_VERIFY_ROWS;
 };
 
 // A tier copy of one block's page, as reads of spilled K/V reach it on any
@@ -714,17 +716,29 @@ struct ExecutionLimits final {
   // unit's plan stores fewer than 16 rows (one or two rows on the column
   // tile, three to eight split: a lone lane's short step, a head's short last
   // pass), which keeps bf16 activations.
-  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept { return lanes * targetVerifyRows; }
+  // `verifyRows` 为家族每 lane 的 verify 行数（QwenHybridLayout::verifyRows）：Qwen 等 16，
+  // DeepSeek-V4.1 32；一步总行数不超过 SPLASH_MAXIMUM_STEP_ROWS。
+  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes, uint32_t verifyRows) noexcept {
+    return lanes * verifyRows < SPLASH_MAXIMUM_STEP_ROWS ? lanes * verifyRows : SPLASH_MAXIMUM_STEP_ROWS;
+  }
   static constexpr uint32_t draftQueryRows = SPLASH_DRAFT_QUERY_ROWS;
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
-  // The most rows of a lane's verify block, which every target kernel takes.
-  static constexpr uint32_t targetVerifyRows = SPLASH_TARGET_VERIFY_ROWS;
+  // The most rows of a lane's verify block, which every target kernel takes:
+  // the ABI's, the lane stride of the lanes' own buffers. A family's lanes
+  // verify at most its own (QwenHybridLayout::verifyRows).
+  static constexpr uint32_t maximumVerifyRows = SPLASH_TARGET_VERIFY_ROWS;
+  // 默认家族（带 GDN / relative attention 的 Qwen 等）每 lane 的 verify 行数；
+  // DeepSeek-V4.1 用 maximumVerifyRows（QwenHybridLayout::verifyRows）。
+  static constexpr uint32_t targetVerifyRows = SPLASH_QWEN_VERIFY_ROWS;
   static constexpr uint32_t draftContextTokens = SPLASH_DRAFT_SLIDING_WINDOW;
   // The most target layers a DFlash2 draft reads (its target_layer_ids).
   static constexpr uint32_t maximumDraftTargetLayers = 8;
-  static constexpr uint32_t speculativeScratchTokens = SPLASH_SPECULATIVE_SCRATCH_TOKENS;
+  // 默认家族的推测 KV 行（targetVerifyRows - 1）；ABI 上限为 SPLASH_SPECULATIVE_SCRATCH_TOKENS，
+  // 家族的为其 verifyRows - 1（ModelMemoryProfile::verifyRows）。
+  static constexpr uint32_t speculativeScratchTokens = targetVerifyRows - 1;
   // One step emits at most its retained verify rows plus a terminal anchor
-  // (a stop token or the last budgeted token) that never receives a KV row.
+  // (a stop token or the last budgeted token) that never receives a KV row:
+  // a default family's. A family's is its verifyRows + 1 (protocolLimitsFor).
   static constexpr uint32_t maximumStepTokens = targetVerifyRows + 1;
   // Direct finite-option scoring (SemIf/Jev): a score-only request carries
   // 2..255 distinct token ids and returns their raw final-position logits.

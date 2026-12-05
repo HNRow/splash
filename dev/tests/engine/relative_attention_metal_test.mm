@@ -854,11 +854,11 @@ std::vector<Tree> treesOf(uint32_t lanes, uint32_t rows) {
   return trees;
 }
 
-// A verify of lanes whose blocks of two tiles' rows are trees (treesOf).
+// A verify of lanes whose blocks of whole attention tiles are trees (treesOf).
 void checkTreeVerify(metal::MetalBackend &backend, kv::Format format, bool int8Queries,
                      ops::RelativeAttentionVariant variant, std::span<const uint32_t> histories) {
-  constexpr uint32_t kRows = SPLASH_TARGET_VERIFY_ROWS;
-  static_assert(kRows == 2 * kv::kAttentionTileRows, "a block of two tiles");
+  constexpr uint32_t kRows = SPLASH_QWEN_VERIFY_ROWS;
+  static_assert(kRows % kv::kAttentionTileRows == 0, "a block of whole tiles");
   std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> lanes{};
   std::copy(histories.begin(), histories.end(), lanes.begin());
   const auto count = uint32_t(histories.size());
@@ -1110,10 +1110,10 @@ void checkWindowWithinHistory(metal::MetalBackend &backend, kv::Format format, b
   // A decode step's single pass of a batch of lanes of a verify block's
   // rows, as trees.
   const auto decoded = [&](ops::RelativeAttentionVariant variant) {
-    const Case data = makeCase(backend, format, int8Queries, variant, kWithin.size(), SPLASH_TARGET_VERIFY_ROWS,
+    const Case data = makeCase(backend, format, int8Queries, variant, kWithin.size(), SPLASH_QWEN_VERIFY_ROWS,
                                kWithin);
-    const Step step = makeStep(backend, data, 0, SPLASH_TARGET_VERIFY_ROWS, kPageTokens,
-                               treesOf(kWithin.size(), SPLASH_TARGET_VERIFY_ROWS));
+    const Step step = makeStep(backend, data, 0, SPLASH_QWEN_VERIFY_ROWS, kPageTokens,
+                               treesOf(kWithin.size(), SPLASH_QWEN_VERIFY_ROWS));
     runDecode(backend, data, step, decodePlanOf(data, step));
     const auto *begin = contents<uint16_t>(step.output);
     return std::vector<uint16_t>(begin, begin + step.output.sizeBytes() / 2);
@@ -1175,7 +1175,7 @@ void checkPlans() {
     // full layer's position scale) and queries' format, and a lane's splits
     // of its own pages.
     const ops::AttentionWorkspace lanes = RelativeAttention::laneWorkspace(layout);
-    for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
+    for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_QWEN_VERIFY_ROWS}})
       for (const uint32_t cores : {kCores, 32U})
         for (const auto variant : {kSliding, kFull}) {
           const std::array steps{ops::PagedAttention::chunkParams(5000, cap, kPageTokens, (5000 + cap + 31) / 32),
@@ -1255,7 +1255,7 @@ void checkPlans() {
   // in 5 and 4 runs each, two lanes in 9; on a 10-core Apple9 GPU a long
   // history in 8 (4 for a verify block) for one lane, four or eight, and four
   // lanes' window in 5 runs each.
-  constexpr uint32_t wide = SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint32_t wide = SPLASH_QWEN_VERIFY_ROWS;
   const uint32_t window = kv::windowAttentionPages(kWindow);
   const auto on = [](uint32_t cores, Tiles tiles = Tiles::Apple10) {
     ops::AttentionCalibration row = tiles == Tiles::Apple9 ? ops::kApple9Attention : test::attentionRow(ops::kNever);
@@ -1323,13 +1323,13 @@ void checkPlans() {
                                                     variant, ops::StepKind::Decode));
         },
         "no relative attention decode kernel", "a decode step of a variant no layer attends was planned");
-  for (const uint32_t cap : {kLaneRows + 1, uint32_t{SPLASH_TARGET_VERIFY_ROWS} + 1})
+  for (const uint32_t cap : {kLaneRows + 1, uint32_t{SPLASH_QWEN_VERIFY_ROWS} + 1})
     rejects(
         [&] {
           const std::array steps{ops::PagedAttention::chunkParams(5000, kLaneRows, kPageTokens, 158),
                                  ops::PagedAttention::chunkParams(70, cap, kPageTokens, 4)};
           static_cast<void>(RelativeAttention::plan(
-              cap > SPLASH_TARGET_VERIFY_ROWS ? std::span(steps).last(1) : std::span(steps), layoutOf(kv::Format::Int8),
+              cap > SPLASH_QWEN_VERIFY_ROWS ? std::span(steps).last(1) : std::span(steps), layoutOf(kv::Format::Int8),
               test::attentionRow(1), ops::Int8Activations::On,
               RelativeAttention::workspace(256, layoutOf(kv::Format::Int8)), kSliding, ops::StepKind::Decode));
         },
@@ -1420,17 +1420,17 @@ int main(int argc, char **argv) {
         checkDecode(backend, format, int8Queries, variant, kHistories, kLaneRows, std::span(kOne).first(4), false);
         checkDecode(backend, format, int8Queries, variant, kTrees, kLaneRows, std::array<uint32_t, 4>{8, 1, 5, 3},
                     true);
-        checkDecode(backend, format, int8Queries, variant, kTrees, SPLASH_TARGET_VERIFY_ROWS,
+        checkDecode(backend, format, int8Queries, variant, kTrees, SPLASH_QWEN_VERIFY_ROWS,
                     std::span(kSixteen).first(4), true);
-        checkDecode(backend, format, int8Queries, variant, kTrees, SPLASH_TARGET_VERIFY_ROWS,
+        checkDecode(backend, format, int8Queries, variant, kTrees, SPLASH_QWEN_VERIFY_ROWS,
                     std::array<uint32_t, 4>{9, 1, 16, 12}, true);
         checkDecode(backend, format, int8Queries, variant, kWide, kLaneRows, kEight, true);
-        for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_TARGET_VERIFY_ROWS}})
+        for (const uint32_t cap : {kLaneRows, uint32_t{SPLASH_QWEN_VERIFY_ROWS}})
           checkDecodeSplitCounts(backend, format, int8Queries, variant, 4103, cap);
         // Apple9's verify blocks' lanes, which rescale every row.
-        checkDecode(backend, format, int8Queries, variant, kTrees, SPLASH_TARGET_VERIFY_ROWS,
+        checkDecode(backend, format, int8Queries, variant, kTrees, SPLASH_QWEN_VERIFY_ROWS,
                     std::array<uint32_t, 4>{9, 1, 16, 12}, true, Tiles::Apple9);
-        checkDecodeSplitCounts(backend, format, int8Queries, variant, 4103, SPLASH_TARGET_VERIFY_ROWS,
+        checkDecodeSplitCounts(backend, format, int8Queries, variant, 4103, SPLASH_QWEN_VERIFY_ROWS,
                                Tiles::Apple9);
         checkDecodeBits(backend, format, int8Queries, variant, 1031, kLaneRows, false);
         checkDecodeBits(backend, format, int8Queries, variant, 2000, 1, false);

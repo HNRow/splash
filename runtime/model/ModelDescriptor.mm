@@ -1073,11 +1073,11 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
 // block indexer): a verify row attends its top blocks, and a row whose
 // history holds no more than those attends it all, through its page table.
 // None for a target whose rows attend every token.
-std::optional<SparseKvShape> sparseKvShape(const QwenHybridLayout &layout) {
+template <class Layout> std::optional<SparseKvShape> sparseKvShape(const Layout &layout) {
   if (layout.kvLayout().reads != kv::Reads::SelectedBlocks) return std::nullopt;
   return SparseKvShape{.blockTokens = layout.indexerBlockTokens,
                        .selectedBlocks = layout.indexerTopBlocks,
-                       .verifyRows = ExecutionLimits::targetVerifyRows,
+                       .verifyRows = Layout::verifyRows,
                        .denseHistoryTokens = layout.indexerTokens()};
 }
 
@@ -1097,8 +1097,8 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
   result.visionSource = visionSource;
   std::visit(
       [&](const auto &layout) {
-        result.capabilities = {layout.vocabularySize,
-                               layout.nativeContextTokens, sparseKvShape(layout), vision.patchSize};
+        result.capabilities = {layout.vocabularySize, layout.nativeContextTokens, sparseKvShape(layout),
+                               vision.patchSize, std::remove_cvref_t<decltype(layout)>::verifyRows};
         result.targetKvLayout = layout.kvLayout(deepSeek41PackedFp4KvEnabled());
         result.stateLayout = {layout.gdnStateLayout(), draft.stateLayout()};
       },
@@ -1137,7 +1137,8 @@ bool ModelDescriptor::valid() const noexcept {
                capabilities.sparseKv == sparseKvShape(layout) &&
                (!capabilities.sparseKv || capabilities.sparseKv->blockTokens == SPLASH_ATTENTION_BLOCK_TOKENS) &&
                vision.tower == layout.visionTower && vision.outputHiddenSize == layout.hiddenSize &&
-               capabilities.imagePatchPixels == vision.patchSize && draftFits &&
+               capabilities.imagePatchPixels == vision.patchSize &&
+               capabilities.verifyRows == std::remove_cvref_t<decltype(layout)>::verifyRows && draftFits &&
                layout.kvLayout(deepSeek41PackedFp4KvEnabled()) == targetKvLayout &&
                layout.gdnStateLayout() == stateLayout.target;
       },

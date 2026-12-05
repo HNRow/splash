@@ -27,10 +27,11 @@
 namespace splash::model {
 
 inline constexpr uint32_t kLaneCount = ExecutionLimits::maximumBatchWidth;
-// The most rows of a decode lane, its verify block's. A decode step's packed
-// rows, its lanes' together, are at most QwenTargetGeometry::stepRows: what
-// the decode arena holds.
-inline constexpr uint32_t kDecodeRows = ExecutionLimits::targetVerifyRows;
+// The rows of a share of a decode row tensor (decodeRowTensor): the fewest a
+// family's lane verifies (QwenHybridLayout::verifyRows). A decode step's
+// packed rows, its lanes' together, are at most QwenTargetGeometry::stepRows:
+// what the decode arena holds.
+inline constexpr uint32_t kDecodeRows = SPLASH_QWEN_VERIFY_ROWS;
 // The rows of a decode lane's draft block (its query rows), the first of a
 // verify block's positions.
 inline constexpr uint32_t kDraftRows = ExecutionLimits::draftQueryRows;
@@ -116,6 +117,7 @@ struct RuntimeGeometry final {
       throw std::invalid_argument("invalid model runtime lanes");
     RuntimeGeometry result;
     target.lanes = lanes;
+    target.verifyRows = descriptor.capabilities.verifyRows;
     result.draft = draft;
     result.target = std::move(target);
     result.target.kvLayout = descriptor.kvLayout(kvFormat);
@@ -191,6 +193,7 @@ struct RuntimeGeometry final {
           .minimumUnitRows = aneFfnRows ? aneFfnRows : 1u,
           .lanesPastChunk = 1,
           .lanes = geometry.target.lanes,
+          .verifyRows = geometry.target.verifyRows,
           .indexPageLanes = geometry.spilledKv ? 1u : 0u,
           .streamsWeights = geometry.streamedExperts || geometry.target.groupedMoePrefill,
           .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - kPrefillRows, kPrefillRows)};
@@ -779,8 +782,8 @@ constexpr uint32_t decodeTensorCount =
 // The lanes' shares a decode tensor holds for steps of up to `lanes` lanes: a
 // row tensor's storage rows (decodeStorageRows) in shares of kDecodeRows, and
 // each lane's of the others.
-[[nodiscard]] constexpr uint32_t decodeTensorLanes(DecodeTensor tensor, uint32_t lanes) noexcept {
-  return decodeRowTensor(tensor) ? decodeStorageRows(lanes) / kDecodeRows : lanes;
+[[nodiscard]] constexpr uint32_t decodeTensorLanes(DecodeTensor tensor, uint32_t lanes, uint32_t verifyRows) noexcept {
+  return decodeRowTensor(tensor) ? decodeStorageRows(lanes, verifyRows) / kDecodeRows : lanes;
 }
 // The lanes of the decode tensors a draft step of `lanes` lanes binds: its
 // rows, a draft's block a lane, as its own projections and the target's
@@ -843,7 +846,7 @@ public:
       uint64_t stride = sizes[tensor];
       offsets_[tensor] = cursor;
       sizes_[tensor] = sizes[tensor];
-      const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held_);
+      const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held_, geometry_.target.verifyRows);
       if (sizes[tensor]) {
         for (uint32_t lane = 0; lane < shares; ++lane) {
           tensors_[lane][tensor] = backend_.view(
@@ -851,7 +854,7 @@ public:
         }
         for (uint32_t lanes = 1; lanes <= held_; ++lanes) {
           slices_[lanes - 1][tensor] = backend_.view(
-              base_, cursor, uint64_t{decodeTensorLanes(static_cast<DecodeTensor>(tensor), lanes)} * stride);
+              base_, cursor, uint64_t{decodeTensorLanes(static_cast<DecodeTensor>(tensor), lanes, geometry_.target.verifyRows)} * stride);
         }
       }
       cursor += alignUp(checkedMultiply(stride, shares, "decode tensor"));
@@ -925,11 +928,11 @@ public:
     return stepRows(whole, 0, whole ? whole.sizeBytes() / target_.shape().rows : 0, rows);
   }
   // The rows of a target row tensor that a step of `lanes` lanes may hold,
-  // kDecodeRows a lane, at most a step's (ExecutionLimits::stepRows).
+  // the family's verify rows a lane, at most a step's (ExecutionLimits::stepRows).
   [[nodiscard]] metal::MetalBuffer lanesRows(TargetTensor tensor, uint32_t lanes) const {
     if (!lanes || lanes > geometry_.target.lanes)
       throw std::out_of_range("invalid decode batch width");
-    return rows(tensor, {0, ExecutionLimits::stepRows(lanes)});
+    return rows(tensor, {0, ExecutionLimits::stepRows(lanes, geometry_.target.verifyRows)});
   }
 
   [[nodiscard]] ops::LinearScratch linearScratch() const { return linearScratch_; }

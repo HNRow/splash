@@ -30,7 +30,7 @@ static_assert(offsetof(GDNDecodeBatchParams, conv_layer_bytes) == 8);
 // The rows of a lane's block and of its pending path the decode kernels hold
 // (kernels/decode/gdn.metal): the narrow rows (SPLASH_GDN_NARROW_ROWS), and
 // with _r16 every row of a verify block.
-static_assert(SPLASH_TARGET_VERIFY_ROWS == 16 && SPLASH_GDN_NARROW_ROWS < SPLASH_TARGET_VERIFY_ROWS,
+static_assert(SPLASH_QWEN_VERIFY_ROWS == 16 && SPLASH_GDN_NARROW_ROWS < SPLASH_QWEN_VERIFY_ROWS,
               "the _r16 kernels hold every row of a block");
 
 // The compiled GDN shapes (kernels/prefill/gdn.metal, kernels/decode/gdn.metal),
@@ -228,7 +228,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   const uint32_t lanes = static_cast<uint32_t>(buffers.tapes.size());
   // Each lane holds 1 to laneCap of the step's rows.
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !state.valid() || !buffers.laneCap ||
-      buffers.laneCap > SPLASH_TARGET_VERIFY_ROWS || buffers.rows < lanes)
+      buffers.laneCap > SPLASH_QWEN_VERIFY_ROWS || buffers.rows < lanes)
     throw std::invalid_argument("invalid GDN decode geometry");
   const CompiledGdn &kernel = compiledGdn(shape);
   GDNDecodeBatchParams params{headFlags(shape, order),
@@ -266,7 +266,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
     params.step_tape[lane] = tape.stepSlot + layerOffset;
     params.pending_path[lane] = tape.pendingPath;
     // A pending path holds rows of a step, its anchor's first.
-    if ((tape.pendingPath && !(tape.pendingPath & 1)) || tape.pendingPath >> SPLASH_TARGET_VERIFY_ROWS ||
+    if ((tape.pendingPath && !(tape.pendingPath & 1)) || tape.pendingPath >> SPLASH_QWEN_VERIFY_ROWS ||
         params.pending_tape[lane] % 16 || params.step_tape[lane] % 16)
       throw std::invalid_argument("invalid GDN decode tape");
     for (uint32_t other = 0; other <= lane; ++other)
@@ -304,7 +304,7 @@ void GDN::addFold(metal::CommandGraph &graph, GdnFoldBuffers buffers, GdnShape s
   const uint64_t codes = codesFolded
                              ? state_codec_layer_bytes(shape.valueHeads * shape.headDimension, shape.headDimension)
                              : state.recurrentLayerBytes;
-  if (!layers || !rows || rows > SPLASH_TARGET_VERIFY_ROWS || !state.valid() || buffers.stepSlot % 16 ||
+  if (!layers || !rows || rows > SPLASH_QWEN_VERIFY_ROWS || !state.valid() || buffers.stepSlot % 16 ||
       codesLayerBytes < codes)
     throw std::invalid_argument("invalid GDN fold geometry");
   const CompiledGdn &kernel = compiledGdn(shape);

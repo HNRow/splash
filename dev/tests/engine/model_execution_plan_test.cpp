@@ -202,7 +202,7 @@ void checkGateUpLayers() {
         // A step's rows, a verify block a lane: a gate/up pair on the decode
         // tiles, past them the up-with-gate pass after the gate's
         // (Linear::addSwiGlu), each the plan it runs.
-        const uint32_t rows = model::ExecutionLimits::stepRows(lanes);
+        const uint32_t rows = model::ExecutionLimits::stepRows(lanes, SPLASH_QWEN_VERIFY_ROWS);
         const auto plan = plans.decodeLinear().plan({{up.outputSize, up.inputSize}, rows,
             rows <= ops::kMaximumDecodeTileRows ? ops::LinearEpilogue::GateUp : ops::LinearEpilogue::UpWithGate}, up);
         const uint64_t gate = plan.gateScratchBytes();
@@ -459,9 +459,9 @@ void checkDecodeStepRows(const model::LoadedModel &loaded) {
     for (uint32_t lanes = 1; lanes <= model::kLaneCount; ++lanes) {
       const auto geometry = model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, parts,
                                                          lanes);
-      const uint32_t rows = model::ExecutionLimits::stepRows(lanes);
+      const uint32_t rows = model::ExecutionLimits::stepRows(lanes, SPLASH_QWEN_VERIFY_ROWS);
       const uint32_t held = model::decodeTargetRows(geometry, plans).rows;
-      require(held == model::decodeTensorLanes(model::DecodeTensor::CapturedTargetHidden, lanes) * model::kDecodeRows &&
+      require(held == model::decodeTensorLanes(model::DecodeTensor::CapturedTargetHidden, lanes, SPLASH_QWEN_VERIFY_ROWS) * model::kDecodeRows &&
                   (lanes > 4 || held == rows),
               "a decode step of " + std::to_string(lanes) + " lanes holds other rows than its verify blocks'");
       uint32_t storage = 0;
@@ -957,14 +957,16 @@ int main() {
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {443'400'192, 424'673'280},
+    // A lane's own verify-block tensors take the ABI's 32 rows (ExecutionLimits::maximumVerifyRows), DeepSeek-V4.1's,
+    // whatever the family's: a 248K vocabulary's 33 constraint-mask rows add 1.9 MiB to four lanes' decode arena.
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {445'431'808, 426'704'896},
                               {517'390'336, 498'663'424, 498'663'424});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'172'160, 263'553'024},
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {272'203'776, 265'584'640},
                               {313'999'360, 307'544'064, 307'380'224});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {396'541'952, 388'612'096}, {807'010'304, 799'080'448, 799'080'448});
+                              {398'573'568, 390'643'712}, {807'010'304, 799'080'448, 799'080'448});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'156'736, 179'830'784}, {593'559'552, 590'446'592, 590'233'600});
+                              {184'795'136, 181'469'184}, {593'559'552, 590'446'592, 590'233'600});
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
     checkTargetArenaTransientAliasing("Qwen3.5-122B",

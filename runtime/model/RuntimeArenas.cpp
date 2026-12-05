@@ -95,9 +95,9 @@ TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::Executio
   // dispatch whatever their histories, and the MoE plan of every step of up
   // to its most rows.
   const ops::AttentionWorkspace lane = attentionWorkspace(geometry, operators, ops::StepKind::Decode);
-  TargetRows shape{.rows = decodeStorageRows(geometry.target.lanes),
+  TargetRows shape{.rows = geometry.target.storageRows(),
                    .chunks = 1,
-                   .chunkRows = decodeStorageRows(geometry.target.lanes),
+                   .chunkRows = geometry.target.storageRows(),
                    .lanes = geometry.target.lanes,
                    .attention = {lane.partialsBytes * geometry.target.lanes, lane.statisticsBytes * geometry.target.lanes},
                    .moe = {}};
@@ -219,11 +219,14 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
     auto &size = result[static_cast<uint32_t>(tensor)];
     size = std::max(size, bytes);
   };
-  // A step's packed rows (decodeRowTensor) and a lane's verify block's
-  // positions: kDecodeRows a lane.
+  // A step's packed rows (decodeRowTensor): kDecodeRows a share. A lane's own
+  // verify-block tensors hold the ABI's most rows (v below), their kernels'
+  // lane stride.
   const uint64_t r = kDecodeRows;
+  // A lane's tree takes a verify block's rows.
+  const uint64_t v = ExecutionLimits::maximumVerifyRows;
   put(DecodeTensor::InputTokens, bytesFor<uint32_t>(r));
-  put(DecodeTensor::DraftPositions, bytesFor<uint32_t>(r));
+  put(DecodeTensor::DraftPositions, bytesFor<uint32_t>(v));
   put(DecodeTensor::ContextProjected,
       bytesFor<uint16_t>(r * geometry.draft.hiddenSize));
   put(DecodeTensor::ContextHidden,
@@ -238,9 +241,9 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   // draft's rows take and one a retained row of which its context commit
   // takes, so one RoPE table per lane serves both.
   put(DecodeTensor::DraftRopeCos,
-      bytesFor<float>(r * geometry.draftRotaryPairs()));
+      bytesFor<float>(v * geometry.draftRotaryPairs()));
   put(DecodeTensor::DraftRopeSin,
-      bytesFor<float>(r * geometry.draftRotaryPairs()));
+      bytesFor<float>(v * geometry.draftRotaryPairs()));
   put(DecodeTensor::FinalHidden,
       bytesFor<uint16_t>(r * geometry.target.hiddenSize));
   put(DecodeTensor::Logits,
@@ -255,7 +258,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
       samplingWorkspace.vocabularyArrivalsBytes);
   put(DecodeTensor::SamplingUniforms, bytesFor<float>(kSamplingUniformCount));
   put(DecodeTensor::ConstraintMasks,
-      bytesFor<uint32_t>(uint64_t{ExecutionLimits::maximumStepTokens} *
+      bytesFor<uint32_t>((v + 1) *
                          geometry.maskWords()));
   put(DecodeTensor::OutputTokens, bytesFor<uint32_t>(r));
   put(DecodeTensor::RetainedCount, sizeof(uint32_t));
@@ -292,9 +295,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   put(DecodeTensor::TopPartialIds, selectorWorkspace.partialIdsBytes);
   put(DecodeTensor::TopPartialValues, selectorWorkspace.partialValuesBytes);
   put(DecodeTensor::TreeRows, bytesFor<ops::TreeRow>(r));
-  put(DecodeTensor::VerifySources, bytesFor<uint32_t>(r));
-  // A lane's tree takes a verify block's rows.
-  const uint64_t v = ExecutionLimits::targetVerifyRows;
+  put(DecodeTensor::VerifySources, bytesFor<uint32_t>(v));
   put(DecodeTensor::DraftTreeTokens, bytesFor<uint32_t>(v));
   put(DecodeTensor::DraftTrees, bytesFor<ops::TreeRow>(v));
   put(DecodeTensor::DraftTreeScores, bytesFor<float>(2 * v));
@@ -370,7 +371,7 @@ uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry,
   const auto sizes = decodeTensorBytes(geometry, operators);
   const uint32_t held = decodeArenaLanes(geometry, operators);
   for (uint32_t tensor = 0; tensor < sizes.size(); ++tensor) {
-    const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held);
+    const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held, geometry.target.verifyRows);
     bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[tensor], shares, "decode tensor")), "decode arena");
   }
   return bytes;
@@ -420,7 +421,7 @@ uint64_t decodeArenaBytes(const RuntimeGeometry &geometry,
 
 uint64_t decodePageTableBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
                               uint32_t pages) {
-  const uint32_t shares = decodeTensorLanes(DecodeTensor::PageTable, decodeArenaLanes(geometry, operators));
+  const uint32_t shares = decodeTensorLanes(DecodeTensor::PageTable, decodeArenaLanes(geometry, operators), geometry.target.verifyRows);
   return alignUp(
       checkedMultiply(bytesFor<SplashKvPage>(uint64_t{kMaximumPageTableEntries} * pages), shares, "decode tensor"));
 }

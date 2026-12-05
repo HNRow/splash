@@ -188,6 +188,9 @@ struct ModelMemoryProfile final {
   // its routed experts stream (model::kPrefillGroupChunks chunks), zero for
   // a chunk's (kvWindowFloorBlocks).
   uint32_t commandPages = 0;
+  // 每 lane 一轮最多验证的行数（ModelCapabilities::verifyRows）：KV 在上下文之后
+  // 为一个解码周期留出 verifyRows - 1 个推测行（ABI 上限为 SPLASH_SPECULATIVE_SCRATCH_TOKENS）。
+  uint32_t verifyRows = model::ExecutionLimits::targetVerifyRows;
 
   [[nodiscard]] std::optional<std::string> validationError() const;
   [[nodiscard]] uint64_t fixedRuntimeBytes() const;
