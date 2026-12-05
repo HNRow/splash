@@ -1042,6 +1042,7 @@ ROUTES = {
         FrontendHandler._post_apply_template, prompt_only=True
     ),
     ("POST", "/v1/judgments"): Route(dialects.scoring.post_judgments),
+    ("POST", "/v1/splash/score"): Route(dialects.scoring.post_raw_score),
     ("POST", "/v1/systemone"): Route(
         dialects.scoring.post_systemone,
         dialects.scoring.ERRORS,

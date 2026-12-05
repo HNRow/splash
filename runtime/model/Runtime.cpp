@@ -40,6 +40,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iomanip>
@@ -350,6 +352,23 @@ QwenTargetPrefillBuffers prefillBuffers(const PrefillArena &arena, uint32_t chun
   buffers.ropeInverseFrequencies = arena.get(PrefillTensor::TargetInverseFrequencies);
   buffers.laneRows = arena.get(PrefillTensor::LaneLayout, chunk);
   return buffers;
+}
+
+// 质量对照（KL/NLL）用：设置 SPLASH_SCORE_LOGITS_DIR 时，把打分请求末位置的
+// 整行原始 fp32 logits 写成 score-<序号>-<prompt 长度>.f32。仅供评测，默认关闭。
+void dumpScoreLogits(const float *row, uint64_t vocabulary, uint32_t promptTokens) {
+  static const char *directory = std::getenv("SPLASH_SCORE_LOGITS_DIR");
+  if (directory == nullptr || *directory == '\0')
+    return;
+  static std::atomic<uint64_t> sequence{0};
+  const std::string path = std::string(directory) + "/score-" + std::to_string(sequence++) + "-" +
+                           std::to_string(promptTokens) + ".f32";
+  const std::string partial = path + ".part";
+  if (std::FILE *file = std::fopen(partial.c_str(), "wb")) {
+    const bool written = std::fwrite(row, sizeof(float), vocabulary, file) == vocabulary;
+    if (std::fclose(file) == 0 && written)
+      std::rename(partial.c_str(), path.c_str());
+  }
 }
 
 } // namespace
@@ -4368,6 +4387,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
           // (the lane's row) in requested order.
           const float *row =
               contents<float>(impl->decodeArena->rows(DecodeTensor::Logits, {lane, 1}), "score logits");
+          dumpScoreLogits(row, impl->geometry.target.vocabularySize, entry.promptTokens);
           result.scoreLogits.reserve(entry.scoreTokens.size());
           for (uint32_t token : entry.scoreTokens) {
             const float logit = row[token];

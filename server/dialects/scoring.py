@@ -547,6 +547,51 @@ def post_judgments(exchange, body, deadline):
     )
 
 
+def prepare_raw_score(app, body, *, deadline):
+    """原始 token 打分：读取 prompt 末位置在指定 token 上的原始 logits。
+    供质量对照（KL/NLL）使用，不套聊天模板。"""
+    unknown = set(body) - {"model", "prompt", "tokens", "priority", "cache_salt"}
+    if unknown:
+        raise APIError(400, f"unsupported fields: {', '.join(sorted(unknown))}")
+    app.check_model(body)
+    tokens = body.get("tokens")
+    if (
+        not isinstance(tokens, list)
+        or not all(type(token) is int for token in tokens)
+        or not 2 <= len(tokens) <= MAX_SCORE_TOKENS
+        or len(set(tokens)) != len(tokens)
+    ):
+        raise APIError(
+            400, f"tokens must be 2 to {MAX_SCORE_TOKENS} distinct token ids"
+        )
+    priority = request_fields.priority(body)
+    cache_salt = request_fields.cache_salt(body)
+    with app.preparation(deadline):
+        prompt = app._completion_prompt(body.get("prompt"))
+        vocabulary = len(app.tokenizer)
+        if any(not 0 <= token < vocabulary for token in tokens):
+            raise APIError(400, "tokens must be in the vocabulary")
+        if len(prompt) > app.max_context:
+            raise ContextLengthError(len(prompt), app.max_context)
+        remaining_request_time(deadline)
+        return app.score_job(prompt, tokens, deadline, priority, cache_salt)
+
+
+def post_raw_score(exchange, body, deadline):
+    job = prepare_raw_score(exchange.app, body, deadline=deadline)
+    exchange.submit(job)
+    result = await_done(exchange, job)
+    exchange.send_json(
+        200,
+        {
+            "model": exchange.app.response_model,
+            "tokens": list(job.score_tokens),
+            "logits": list(result.option_logits),
+            "usage": {"input_tokens": result.prompt_tokens, "output_tokens": 0},
+        },
+    )
+
+
 def post_systemone(exchange, body, deadline):
     answers = {}
     input_tokens = 0
