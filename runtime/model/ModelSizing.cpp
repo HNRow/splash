@@ -90,19 +90,19 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
 // (deepSeek41EngramTables): a table that only streams, through a row cache,
 // or, where `streams` leaves it to load, more than a Mac holds. The hash's
 // buffers, from the metadata, load with the weights.
-void addEngramTables(StreamableWeights &weights, const GgufFile &target, const DeepSeek41Layout &layout,
+// 原生 safetensors 检查点同样如此：行数取自各层 engram.embed，行宽为真 FP8 的 dim + dim/32 字节。
+void addEngramTables(StreamableWeights &weights, const DeepSeek41Layout &layout, uint64_t rows, uint64_t rowBytes,
                      bool streams) {
   weights.tableStreamsOnly = true;
   weights.loadedBytes += deepSeek41EngramHashBytes(layout);
-  const DeepSeek41EngramTables tables = deepSeek41EngramTables(target, layout);
-  const uint64_t bytes = tables.table.rows * tables.table.rowBytes;
+  const uint64_t bytes = rows * rowBytes;
   if (!streams) {
     weights.loadedBytes += bytes;
     return;
   }
   weights.tableBytes = bytes;
-  weights.tableRowBytes = tables.table.rowBytes;
-  sizeTableStores(weights, tables.table.rowBytes, streamedTableRows(layout));
+  weights.tableRowBytes = rowBytes;
+  sizeTableStores(weights, rowBytes, streamedTableRows(layout));
 }
 
 // The bytes of the images of DSpark's GGUF in `directory`, its experts
@@ -134,16 +134,24 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
               layout,
               [&](gguf::PlanOptions options) { return plan.images(target.file(), readingValues(options)); },
               streams, plan.layerImages, plan.firstMoeLayer);
-          if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, DeepSeek41Layout>)
-            addEngramTables(weights, target.file(), layout, streams.streamTable);
+          if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, DeepSeek41Layout>) {
+            const DeepSeek41EngramTables tables = deepSeek41EngramTables(target.file(), layout);
+            addEngramTables(weights, layout, tables.table.rows, tables.table.rowBytes, streams.streamTable);
+          }
           return weights;
         }
         const SafetensorsCheckpoint checkpoint(directory);
         const SafetensorsTargetPlan plan = safetensorsTargetPlan(layout);
-        return targetWeights(
+        StreamableWeights weights = targetWeights(
             layout,
             [&](gguf::PlanOptions options) { return plan.images(checkpoint, readingValues(options)).images; },
             streams, plan.layerImages, plan.firstMoeLayer);
+        if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, DeepSeek41Layout>) {
+          const uint64_t dim = layout.deepseek.engramHeadDimension;
+          addEngramTables(weights, layout, deepSeek41SafetensorsEngramRows(checkpoint, layout), dim + dim / 32,
+                          streams.streamTable);
+        }
+        return weights;
       },
       descriptor.target);
   if (descriptor.draft.dflash()) result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);

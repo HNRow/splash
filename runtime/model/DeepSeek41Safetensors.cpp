@@ -598,4 +598,23 @@ void loadDeepSeek41SafetensorsEngram(metal::MetalBackend &backend, const Safeten
   }
 }
 
+// 功能：统计 safetensors 检查点中 DeepSeek-V4.1 Engram 表总行数（各 Engram 层 engram.embed.weight 行数之和），
+//       供显存规划在加载前确定流式表大小（行宽 dim + dim/32 字节）。
+// 参数：checkpoint 已索引的检查点；layout 模型布局。
+// 返回值：Engram 总行数；张量缺失或维度不符时抛出 WeightStoreError。
+uint64_t deepSeek41SafetensorsEngramRows(const SafetensorsCheckpoint &checkpoint, const DeepSeek41Layout &layout) {
+  const DeepSeek41Dimensions &d = layout.deepseek;
+  const std::string prefix = detectPrefix(checkpoint);
+  uint64_t rows = 0;
+  for (uint32_t layer = 0; layer < layout.layers; ++layer) {
+    if (!DeepSeek41Dimensions::has(d.engramLayers, layer)) continue;
+    const std::string name = prefix + "layers." + std::to_string(layer) + ".engram.embed.weight";
+    const SourceTensor &w = checkpoint.require(name);
+    if (w.shape.size() != 2 || w.shape[1] != d.engramHeadDimension)
+      throw WeightStoreError("unexpected safetensors Engram shape: " + name);
+    rows += w.shape[0];
+  }
+  return rows;
+}
+
 } // namespace splash::model

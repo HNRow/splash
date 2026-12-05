@@ -815,15 +815,28 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
         _u64(span.digest_hi, "image digest")
         content_height = _u32(span.content_height, "image content height")
         content_width = _u32(span.content_width, "image content width")
-        if (
-            grid_height < 2
-            or grid_width < 2
-            or grid_height % 2
-            or grid_width % 2
-            or grid_height * grid_width > MAX_IMAGE_PATCHES
-        ):
-            raise ValueError("image grid must be even-sided and within the patch limit")
-        if tokens != (grid_height // 2) * (grid_width // 2):
+        if span.patch == 14:
+            # DeepSeek-V4.1 视觉：14px 补丁、3x3 下采样，任意正整数网格；token 含首尾及每行行尾边界符
+            # （与 runtime/ops/Vision.hpp ImageGrid::validFor/tokensFor 一致）。
+            merged = -(-grid_height // 3) * (-(-grid_width // 3) + 1) + 2
+            if (
+                grid_height < 1
+                or grid_width < 1
+                or grid_height * grid_width > MAX_IMAGE_PATCHES
+                or merged > 1024
+            ):
+                raise ValueError("image grid must be within the patch and token limits")
+        else:
+            if (
+                grid_height < 2
+                or grid_width < 2
+                or grid_height % 2
+                or grid_width % 2
+                or grid_height * grid_width > MAX_IMAGE_PATCHES
+            ):
+                raise ValueError("image grid must be even-sided and within the patch limit")
+            merged = (grid_height // 2) * (grid_width // 2)
+        if tokens != merged:
             raise ValueError("image span tokens must equal the merged grid size")
         if (
             content_height > grid_height * span.patch

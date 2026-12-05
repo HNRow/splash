@@ -266,6 +266,7 @@ void readDeepSeek41EngramHash(metal::MetalBackend &backend, const GgufFile &targ
 struct BlockTargetFormat;
 struct MoeExperts;
 struct SafetensorsTargetPlan;
+class SafetensorsCheckpoint;
 class SafetensorsTargetLoader;
 class WeightFile;
 
@@ -279,6 +280,9 @@ class WeightFile;
 // 返回值：无；哈希表或 Engram 张量缺失/维度不匹配时抛出 WeightStoreError。
 void loadDeepSeek41SafetensorsEngram(metal::MetalBackend &backend, const SafetensorsTargetLoader &loader,
                                      DeepSeek41Weights &weights);
+// 功能：safetensors 检查点中 Engram 表的总行数（规划流式表内存用）。
+[[nodiscard]] uint64_t deepSeek41SafetensorsEngramRows(const SafetensorsCheckpoint &checkpoint,
+                                                       const DeepSeek41Layout &layout);
 
 // A layer of `layout` from its image (GgufImage.cpp DeepSeek41Gguf::layer):
 // the target's, or a DSpark draft's (model/DSpark.hpp), whose layers are the

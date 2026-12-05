@@ -96,10 +96,13 @@ def _encodes_segments_alone(backend):
         "ByteLevel"
     ] or parts[-1].get("add_prefix_space"):
         return False
-    return (
-        backend.normalizer is None
-        or json.loads(backend.normalizer.__getstate__()).get("type") == "NFC"
-    )
+    if backend.normalizer is None:
+        return True
+    normalizer = json.loads(backend.normalizer.__getstate__())
+    # 空的 Sequence normalizer 不改变文本，等同于没有 normalizer（DeepSeek-V4.1 原生 tokenizer.json）。
+    if normalizer.get("type") == "Sequence" and not normalizer.get("normalizers"):
+        return True
+    return normalizer.get("type") == "NFC"
 
 
 def _rest_pattern(rests):
