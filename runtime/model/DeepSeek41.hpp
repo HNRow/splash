@@ -78,7 +78,10 @@ struct DeepSeek41Layout final : QwenHybridLayout {
   static constexpr std::string_view ggufArchitecture = "deepseek41";
   static constexpr bool loadsSafetensors = true;
   static constexpr ops::VisionTower visionTower = ops::VisionTower::DeepSeek41;
-  static constexpr uint32_t verifyRows = SPLASH_TARGET_VERIFY_ROWS;
+  // 每 lane 验证 16 行：32 行宽 Copy Draft 实测照抄类更快、新写类变慢（wide32 试验与
+  // f45c9b37 真权重测速），生产沿用 16 行；ABI 缓冲上限仍为 SPLASH_TARGET_VERIFY_ROWS。
+  static constexpr uint32_t verifyRows = 16u;
+  static_assert(verifyRows <= SPLASH_TARGET_VERIFY_ROWS);
   // DeepSeek-V4.1 图像占位符词元 ID（<｜deepseek_image｜>），用于 Engram 屏蔽与视觉路由。
   static constexpr uint32_t kImageTokenId = 129264u;
 
