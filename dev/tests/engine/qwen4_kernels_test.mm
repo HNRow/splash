@@ -943,6 +943,7 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
     result.rows += static_cast<uint32_t>(lane.tree.size());
     most = std::max(most, static_cast<uint32_t>(lane.tree.size()));
   }
+  const uint32_t laneCap = most <= 8 ? 8u : 16u;
   const uint32_t rows = result.rows, stride = words * 32;
   std::vector<float> query, key;
   std::vector<ops::TreeRow> tree;
@@ -957,7 +958,7 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
     for (const ops::TreeRow &row : lane.tree) ropePositions.insert(ropePositions.end(), 3, lane.anchor + row.depth);
     // The blocks a verify block's most rows complete from the anchor on, as
     // Qwen4Steps writes them.
-    const std::vector<BlockIndexerBlock> laneBlocks = qsaRecords(lane.anchor, SPLASH_TARGET_VERIFY_ROWS);
+    const std::vector<BlockIndexerBlock> laneBlocks = qsaRecords(lane.anchor, laneCap);
     std::ranges::copy(laneBlocks, records.begin() + uint64_t{l} * kLaneRecords);
     counts.push_back(static_cast<uint32_t>(laneBlocks.size()));
     anchors.push_back(lane.anchor);
@@ -974,7 +975,6 @@ QsaTreeResult qsaTreeStep(MetalBackend &backend, std::span<const QsaTreeLane> la
   result.scores = upload(backend, std::vector<uint32_t>(uint64_t{rows} * stride, kQsaPoison));
   result.mask = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison));
   result.rowMasks = upload(backend, std::vector<uint32_t>(rows, kQsaPoison));
-  const uint32_t laneCap = most <= 8 ? 8u : 16u;
   const ops::IndexerTreeRows treeRowsOf{laneRows, treeRows, rows, laneCap, anchors, {tables, 0}, top, words, stride};
   CommandGraph graph;
   ops::RoPE::addTables(graph, upload(backend, ropePositions), draftRope, weights.invFreq, draftRope, cosT, sinT,

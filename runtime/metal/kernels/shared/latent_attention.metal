@@ -369,12 +369,12 @@ kernel void latent_attention_softmax_f16(device float *scores [[buffer(0)]],
 
 // 功能：256 线程低寄存器单趟读隐注意力 Softmax（count <= 3072 时每线程仅占 3 个 float4 寄存器、2 次线程组同步，
 //      仅 1 次 float4 DRAM 读 + 1 次 fast::exp2 + 1 次 half4/float4 写回，消除原 32 线程核 3 遍读 DRAM 与 2 遍 exp 开销）。
-// 参数：WriteF16 true 原地写入 half 权重，false 原地写回 float；scores/counts/sinks/p/group/tid/lane/sg/partials 核参数。
+// 参数：WriteF16 true 原地写入 half 权重，false 原地写回 float；peaks/sums 分别存放各 SIMD 组的最大值和指数和。
 // 返回值：无。
 template <bool WriteF16>
 inline void latent_softmax_v4_impl(device float *scores, device const uint *counts, device const float *sinks,
                                    constant LatentAttentionParams &p, uint2 group, uint tid, uint lane, uint sg,
-                                   threadgroup float *partials) {
+                                   threadgroup float *peaks, threadgroup float *sums) {
   constexpr uint kSoftThreads = 256u;
   constexpr uint kSoftSgs = 8u;
   constexpr uint kVecStride = kSoftThreads * 4u;
@@ -407,11 +407,11 @@ inline void latent_softmax_v4_impl(device float *scores, device const uint *coun
       vals[i] = v;
     }
     peak = simd_max(peak);
-    if (lane == 0u) partials[sg] = peak;
+    if (lane == 0u) peaks[sg] = peak;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float gmax = partials[0];
+    float gmax = peaks[0];
 #pragma unroll
-    for (uint g = 1u; g < kSoftSgs; ++g) gmax = max(gmax, partials[g]);
+    for (uint g = 1u; g < kSoftSgs; ++g) gmax = max(gmax, peaks[g]);
     peak = gmax;
 
     float sum = 0.0f;
@@ -432,11 +432,12 @@ inline void latent_softmax_v4_impl(device float *scores, device const uint *coun
       }
     }
     sum = simd_sum(sum);
-    if (lane == 0u) partials[sg] = sum;
+    // Other SIMD groups may still be reading peaks after the first barrier.
+    if (lane == 0u) sums[sg] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float gsum = fast::exp2((sink - peak) * kLog2E);
 #pragma unroll
-    for (uint g = 0u; g < kSoftSgs; ++g) gsum += partials[g];
+    for (uint g = 0u; g < kSoftSgs; ++g) gsum += sums[g];
     const float inverse = 1.0f / gsum;
 
     if constexpr (WriteF16) {
@@ -476,21 +477,21 @@ inline void latent_softmax_v4_impl(device float *scores, device const uint *coun
   float peak = sink;
   for (uint k = tid; k < count; k += kSoftThreads) peak = max(peak, s[k]);
   peak = simd_max(peak);
-  if (lane == 0u) partials[sg] = peak;
+  if (lane == 0u) peaks[sg] = peak;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float gmax = partials[0];
+  float gmax = peaks[0];
 #pragma unroll
-  for (uint g = 1u; g < kSoftSgs; ++g) gmax = max(gmax, partials[g]);
+  for (uint g = 1u; g < kSoftSgs; ++g) gmax = max(gmax, peaks[g]);
   peak = gmax;
 
   float sum = 0.0f;
   for (uint k = tid; k < count; k += kSoftThreads) sum += fast::exp2((s[k] - peak) * kLog2E);
   sum = simd_sum(sum);
-  if (lane == 0u) partials[sg] = sum;
+  if (lane == 0u) sums[sg] = sum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float gsum = fast::exp2((sink - peak) * kLog2E);
 #pragma unroll
-  for (uint g = 0u; g < kSoftSgs; ++g) gsum += partials[g];
+  for (uint g = 0u; g < kSoftSgs; ++g) gsum += sums[g];
   const float inverse = 1.0f / gsum;
 
   if constexpr (WriteF16) {
@@ -517,8 +518,8 @@ kernel void latent_attention_softmax_v4(device float *scores [[buffer(0)]],
                                         uint tid [[thread_index_in_threadgroup]],
                                         uint lane [[thread_index_in_simdgroup]],
                                         uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float partials[8];
-  latent_softmax_v4_impl<false>(scores, counts, sinks, p, group, tid, lane, sg, partials);
+  threadgroup float peaks[8], sums[8];
+  latent_softmax_v4_impl<false>(scores, counts, sinks, p, group, tid, lane, sg, peaks, sums);
 }
 
 // 功能：256 线程寄存器驻留隐注意力 Softmax 核入口（FP16 原地写回）。
@@ -532,8 +533,8 @@ kernel void latent_attention_softmax_f16_v4(device float *scores [[buffer(0)]],
                                             uint tid [[thread_index_in_threadgroup]],
                                             uint lane [[thread_index_in_simdgroup]],
                                             uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float partials[8];
-  latent_softmax_v4_impl<true>(scores, counts, sinks, p, group, tid, lane, sg, partials);
+  threadgroup float peaks[8], sums[8];
+  latent_softmax_v4_impl<true>(scores, counts, sinks, p, group, tid, lane, sg, peaks, sums);
 }
 
 // Each head's output of a row: its keys summed by its weights, fp32; with

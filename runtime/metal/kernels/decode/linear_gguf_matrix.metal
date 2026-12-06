@@ -56,29 +56,42 @@ inline void project(device const bfloat *input, Planes planes, device const bflo
   fused_formats()(p.format, [&](auto f) {
     typedef decltype(f) F;
     quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
-    matrix_sums<F, Fragments>(
-        input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, column0, begin + sg, end, GGUF_COLUMN_SPLITS,
-        shared.table, ushort(lane), [&](ushort fi, auto elements) __attribute__((always_inline)) {
-          // The fragment's live rows, which alone meet: a plan's rows past them are padding.
-          const uint first = uint(fi) * kMatrixFragmentRows,
-                     rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-          elements([&](uint row, uint column, float v) __attribute__((always_inline)) {
-            if (row < rows) shared.parts[sg][row][column] = v;
-          });
-          threadgroup_barrier(mem_flags::mem_threadgroup);
+    const auto fold = [&](ushort fi, auto elements) __attribute__((always_inline)) {
+      // The fragment's live rows, which alone meet: a plan's rows past them are padding.
+      const uint first = uint(fi) * kMatrixFragmentRows;
+      const uint rows = live > first ? min(live - first, uint(kMatrixFragmentRows)) : 0;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      elements([&](uint row, uint column, float v) __attribute__((always_inline)) {
+        if (row < rows) shared.parts[sg][row][column] = v;
+      });
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
-          for (uint o = 0; o < kOutputs; ++o) {
-            const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
-                       column = index % GGUF_COLUMN_COLUMNS, r = row0 + first + row;
-            if (row >= rows) continue;
-            float total = 0.0f;
-            for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][column];
-            own[fi][o] = total;
-            if (p.splits > 1) partials[partial(split, r, column)] = total;
-            else output[at(r, column)] = gguf_epilogue<Ep, Out>(total, aux, at(r, column));
-          }
-        });
+      for (uint o = 0; o < kOutputs; ++o) {
+        const uint index = tid + o * GGUF_COLUMN_THREADS, row = index / GGUF_COLUMN_COLUMNS,
+                   column = index % GGUF_COLUMN_COLUMNS, r = row0 + first + row;
+        if (row >= rows) continue;
+        float total = 0.0f;
+        for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += shared.parts[s][row][column];
+        own[fi][o] = total;
+        if (p.splits > 1) partials[partial(split, r, column)] = total;
+        else output[at(r, column)] = gguf_epilogue<Ep, Out>(total, aux, at(r, column));
+      }
+    };
+    // On M5 Ultra with shader validation, NVFP4's four live accumulators
+    // can corrupt a partition before reduction. Accumulate two at a time.
+    if constexpr (Fragments == 4 && F::Id == GGUF_FMT_NVFP4) {
+#pragma clang loop unroll(disable)
+      for (ushort first = 0; first < Fragments; first += 2) {
+        matrix_sums<F, 2>(input + (ulong(row0) + ulong(first) * kMatrixFragmentRows) * K,
+            K, planes.w0, planes.w1, planes.meta, column0, begin + sg, end, GGUF_COLUMN_SPLITS,
+            shared.table, ushort(lane), [&](ushort fi, auto elements) __attribute__((always_inline)) {
+              fold(first + fi, elements);
+            });
+      }
+    } else {
+      matrix_sums<F, Fragments>(input + ulong(row0) * K, K, planes.w0, planes.w1, planes.meta, column0,
+          begin + sg, end, GGUF_COLUMN_SPLITS, shared.table, ushort(lane), fold);
+    }
   });
   if (p.splits == 1) return;
   // One counter per 32 destination columns of each row group.

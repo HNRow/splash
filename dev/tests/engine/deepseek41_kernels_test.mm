@@ -97,6 +97,28 @@
 #include <string>
 #include <vector>
 
+// 诊断：打印两块 float 输出第一个逐位不同的位置及差异个数（仅用于定位非确定性）。
+static void reportFloatDiff(const void *a, const void *b, uint64_t bytes, uint32_t heads, uint32_t dim,
+                            const std::string &what) {
+  const auto *x = static_cast<const uint32_t *>(a);
+  const auto *y = static_cast<const uint32_t *>(b);
+  const uint64_t n = bytes / 4;
+  uint64_t diffs = 0, first = n;
+  for (uint64_t i = 0; i < n; ++i)
+    if (x[i] != y[i]) {
+      if (first == n) first = i;
+      ++diffs;
+    }
+  if (!diffs) return;
+  float fx, fy;
+  std::memcpy(&fx, x + first, 4);
+  std::memcpy(&fy, y + first, 4);
+  std::fprintf(stderr, "DIFF %s: %llu/%llu words, first row %llu head %llu dim %llu: %.9g vs %.9g\n", what.c_str(),
+               (unsigned long long)diffs, (unsigned long long)n,
+               (unsigned long long)(first / (uint64_t(heads) * dim)), (unsigned long long)(first / dim % heads),
+               (unsigned long long)(first % dim), fx, fy);
+}
+
 namespace {
 
 using splash::metal::BufferStorage;
@@ -1328,6 +1350,7 @@ void pagedLatentTest(MetalBackend &backend, uint32_t rows) {
                               keyStride, scale, rows, true);
     run(backend, graph);
   }
+  reportFloatDiff(fromPages.contents(), fromPools.contents(), outBytes, kHeads, kLatent, at + "paged vs pooled");
   check(std::memcmp(fromPages.contents(), fromPools.contents(), outBytes) == 0,
         at + "latent attention bitwise the pooled attention over the same keys");
 
@@ -1559,6 +1582,7 @@ void pagedFp4LatentTest(MetalBackend &backend, uint32_t rows) {
                               scale, rows, nax);
     run(backend, graph);
     unsetenv("SPLASH_DS41_LATENT_VALUES_FP16");
+    reportFloatDiff(fromPages.contents(), fromPools.contents(), outBytes, kHeads, kLatent, at + label);
     check(std::memcmp(fromPages.contents(), fromPools.contents(), outBytes) == 0,
           at + label + " bitwise identical to BF16 pool");
   };

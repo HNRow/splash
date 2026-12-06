@@ -257,7 +257,8 @@ public:
   QwenStateStorage(metal::MetalBackend &backend,
                    metal::AllocationAdmission admitAllocation,
                    CompositeStateLayout layout,
-                   std::shared_ptr<SlotFile> file);
+                   std::shared_ptr<SlotFile> file,
+                   uint32_t verifyRows = ExecutionLimits::targetVerifyRows);
 
   ~QwenStateStorage();
   QwenStateStorage(const QwenStateStorage &) = delete;
@@ -493,6 +494,7 @@ private:
   metal::MetalBackend &backend_;
   metal::AllocationAdmission admitAllocation_;
   CompositeStateLayout layout_;
+  uint32_t verifyRows_;
   std::shared_ptr<StateAllocationTracker> allocations_;
   std::shared_ptr<QwenBufferPool> pool_;
   std::array<Lane, ExecutionLimits::maximumBatchWidth> lanes_;

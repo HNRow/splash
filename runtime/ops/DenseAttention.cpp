@@ -33,7 +33,9 @@ bool useDenseAttention64M64(const DenseAttentionTensors &tensors, uint32_t heads
     const std::string_view v(env);
     return v != "0" && v != "off" && v != "false" && v != "OFF" && v != "FALSE";
   }
-  return rows >= 2048u;
+  // The M64 path corrupts occasional rows across runs. Keep it opt-in for
+  // diagnosis until that is root-caused; production uses the standard tile.
+  return false;
 }
 
 // The bytes of `tensor` the kernel reaches over `rows` rows of `width`

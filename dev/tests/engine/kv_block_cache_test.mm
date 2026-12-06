@@ -70,7 +70,7 @@ constexpr uint32_t kSelectedBlocks = 64;
 
 constexpr model::SparseKvShape shapeOf(uint32_t selectedBlocks) {
   return {.blockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, .selectedBlocks = selectedBlocks,
-          .verifyRows = SPLASH_TARGET_VERIFY_ROWS, .denseHistoryTokens = 0};
+          .verifyRows = model::ExecutionLimits::targetVerifyRows, .denseHistoryTokens = 0};
 }
 
 constexpr kv::Layout layoutOf(kv::Format format) {

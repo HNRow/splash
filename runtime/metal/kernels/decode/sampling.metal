@@ -905,6 +905,7 @@ inline void search_row(TargetRow row, device const TargetShardMass *masses,
 
 // Where the distribution of each selected row of the sampled lanes ends, one
 // group per row.
+[[max_total_threads_per_threadgroup(SPLASH_TARGET_VOCABULARY_THREADS)]]
 kernel void decode_sample_vocabulary_search(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],
@@ -934,6 +935,7 @@ kernel void decode_sample_vocabulary_search(
 // position's probabilities the selector wrote, and that position's
 // candidates) with the lane's uniforms SPLASH_TARGET_VERIFY_ROWS +
 // i * SPLASH_TREE_CHILDREN on.
+[[max_total_threads_per_threadgroup(SPLASH_TARGET_VOCABULARY_THREADS)]]
 kernel void decode_sample_vocabulary_draw(
     device const float *logits [[buffer(0)]],
     device const uint *token_mask [[buffer(1)]],

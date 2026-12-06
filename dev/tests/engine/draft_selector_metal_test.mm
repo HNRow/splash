@@ -1239,7 +1239,7 @@ void verifyRowsLayout(MetalBackend &backend) {
   uint32_t short_ = 0, floored = 0;
   for (uint32_t trial = 0; trial < 600; ++trial) {
     const uint32_t lanes = 1 + trial % kLanes;
-    const uint32_t cap = 1 + random.next() % kBlock;
+    const uint32_t cap = 1 + random.next() % std::min(kBlock, SPLASH_MAXIMUM_STEP_ROWS / lanes);
     const uint32_t rows = lanes + random.next() % (lanes * cap - lanes + 1);
     std::vector<DrawnTree> trees;
     DraftSelectorBuffers b{};
@@ -1590,7 +1590,7 @@ void invalidRequests(MetalBackend &backend) {
             "an impossible shard count was accepted");
   // A tree deeper than a block's rows, a chain past a block's rows after its
   // anchor and more children than the kernel ranks.
-  for (const DraftTreeLane &bad : {DraftTreeLane{1, kBlock, 0, 1}, DraftTreeLane{1, 3, kChain + 1, 1},
+  for (const DraftTreeLane &bad : {DraftTreeLane{1, SPLASH_TARGET_VERIFY_ROWS, 0, 1}, DraftTreeLane{1, 3, kChain + 1, 1},
                                    DraftTreeLane{1, 3, 0, SPLASH_TREE_CHILDREN + 1}})
     rejects([&] { add(std::array{bad}); }, "invalid draft tree lane", "an impossible tree lane was accepted");
   DraftCalibration slope, intercept;
@@ -1601,7 +1601,7 @@ void invalidRequests(MetalBackend &backend) {
             "invalid draft tree calibration", "an invalid calibration was accepted");
   // Steps of no lane or one past a batch, of no cap or one past a block's rows, and of
   // fewer rows than their anchors or more than their caps hold.
-  for (const StepRows &bad : {StepRows{0, 1, 1}, StepRows{kLanes + 1, kLanes + 1, 1}, StepRows{2, 4, 0}, StepRows{2, 4, kBlock + 1},
+  for (const StepRows &bad : {StepRows{0, 1, 1}, StepRows{kLanes + 1, kLanes + 1, 1}, StepRows{2, 4, 0}, StepRows{2, 4, SPLASH_TARGET_VERIFY_ROWS + 1},
                               StepRows{2, 1, 2}, StepRows{2, 5, 2}})
     rejects([&] { DraftSelector::addVerifyRows(graph, f.buffers, bad); }, "invalid decode step rows",
             "impossible step rows were encoded");

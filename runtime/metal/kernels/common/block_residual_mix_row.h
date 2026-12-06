@@ -2,6 +2,7 @@
 
 #include "metal/abi/BlockResidualMix.h"
 #include "metal/kernels/common/short_convolution_row.h"
+#include "metal/kernels/common/rms_inverse.h"
 
 #include <metal_stdlib>
 
@@ -41,6 +42,61 @@ __attribute__((always_inline)) inline void block_residual_mix_softmax(threadgrou
     }
     for (uint s = 0; s < states; ++s) query[s] /= total;
   }
+}
+
+// Reduce the SIMD-group partials in the same order as the normalized-dot reference.
+template <uint Groups>
+inline float block_residual_mix_ordered_total(threadgroup const float *partials) {
+  float total = 0.0f;
+  for (uint g = 0; g < Groups; ++g) total += partials[g];
+  return total;
+}
+
+// Compute the state's inverse RMS before rounding each normalized input to
+// fp32 for the dot product. Scaling a completed dot changes that rounding.
+template <uint Threads, uint Queries, class Current, class Shared>
+__attribute__((noinline)) void block_residual_mix_normalized_scores(
+    BlockResidualMixRow<Current> mix, device const float *queries, uint query_count,
+    constant BlockResidualMixParams &p, uint tid, uint lane, uint sg, threadgroup Shared &shared) {
+  constexpr uint kGroups = Threads / 32;
+  constexpr uint kStates = BLOCK_RESIDUAL_MIX_MAXIMUM_STATES;
+  const uint states = mix.states();
+  float squares[kStates]{};
+  for (uint d = tid; d < p.hidden; d += Threads)
+    for (uint s = 0; s < kStates; ++s)
+      if (s < states) {
+        const float x = mix.state(s, d);
+        squares[s] += x * x;
+      }
+  for (uint s = 0; s < kStates; ++s) {
+    const float partial = metal::simd_sum(squares[s]);
+    if (lane == 0) shared.partials[s * kGroups + sg] = partial;
+  }
+  metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  if (tid < states) {
+    const float squares = block_residual_mix_ordered_total<kGroups>(shared.partials + tid * kGroups);
+    shared.inverse[tid] = metal::rsqrt(squares / p.hidden + kRmsEpsilon);
+  }
+  metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+  float dots[Queries * kStates]{};
+  for (uint d = tid; d < p.hidden; d += Threads)
+    for (uint s = 0; s < kStates; ++s)
+      if (s < states) {
+        const float normalized = mix.state(s, d) * shared.inverse[s];
+        for (uint q = 0; q < query_count; ++q)
+          dots[q * kStates + s] += queries[ulong(q) * p.hidden + d] * normalized;
+      }
+  for (uint i = 0; i < Queries * kStates; ++i) {
+    const float partial = metal::simd_sum(dots[i]);
+    if (lane == 0) shared.partials[i * kGroups + sg] = partial;
+  }
+  metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  if (tid < query_count * kStates && tid % kStates < states)
+    shared.weights[tid] = block_residual_mix_ordered_total<kGroups>(shared.partials + tid * kGroups);
+  metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+  if (tid == 0) block_residual_mix_softmax(shared.weights, query_count, kStates, states, p);
+  metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 }
 
 // Query q's output at column d: the weighted sum of the normalized states,

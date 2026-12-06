@@ -31,7 +31,9 @@ struct DenseAttentionScratch {
     alignas(16) bfloat probabilities[M * N];
     float row_sum[M];
     float previous_scale[M];
-    uint any_rescale;
+    // 按键块奇偶交替的两个 rescale 标志：避免快 simdgroup 进入下一块清零时，
+    // 慢 simdgroup 尚未读取本块标志而跳过 rescale（M64 偶发坏行根因）。
+    uint any_rescale[2];
 };
 
 // 功能：稠密多头自注意力（FlashAttention 风格）通用分块内核主体，支持 (M=32,N=128) 与 (M=64,N=64) 瓦片。
@@ -115,6 +117,9 @@ inline void dense_attention_body(
         if (running.is_valid_element(i))
             running[i] = 0.0f;
     }
+    // 首块槽位在第一个 barrier 前清零；此前没有任何线程读取标志。
+    if (thread_index == 0)
+        scratch.any_rescale[0] = 0u;
     threadgroup const float4 *row_scores =
         reinterpret_cast<threadgroup const float4 *>(score_storage + row * N);
     threadgroup bfloat4 *row_probabilities =
@@ -128,9 +133,11 @@ inline void dense_attention_body(
             decltype(q0), decltype(k0), float>();
         qk.run(q0, k0, scores);
         scores.store(s0);
-        if (thread_index == 0)
-            scratch.any_rescale = 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        // 所有线程已越过本块第一个 barrier，上一块（同奇偶槽位）的读取均已结束，
+        // 此时清零下一块槽位是安全的；下一块的写入在其第一个 barrier 之后。
+        if (thread_index == 0)
+            scratch.any_rescale[(tile + 1) & 1u] = 0u;
 
         // Keys at or past `limit` lie past the sequence and are masked.
         const int limit = int(params.rows) - int(tile * N);
@@ -179,11 +186,11 @@ inline void dense_attention_body(
             previous_scale[row] = scale;
             row_sum[row] = running_sum;
             if (tile > 0 && scale != 1.0f)
-                scratch.any_rescale = 1u;
+                scratch.any_rescale[tile & 1u] = 1u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tile > 0 && scratch.any_rescale != 0u) {
+        if (tile > 0 && scratch.any_rescale[tile & 1u] != 0u) {
             for (ushort i = 0; i < running.get_capacity(); ++i) {
                 if (!running.is_valid_element(i))
                     continue;

@@ -620,6 +620,7 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
 }
 
 // A threadgroup per row of a prompt sequence's batch.
+[[max_total_threads_per_threadgroup(BLOCK_INDEXER_SELECT_THREADS)]]
 kernel void block_indexer_select(device const float *scores [[buffer(0)]],
                                  device uint *mask [[buffer(1)]],
                                  constant BlockIndexerSequenceParams &p [[buffer(2)]],
@@ -644,6 +645,7 @@ kernel void block_indexer_select(device const float *scores [[buffer(0)]],
 // as a chain's do, the words the tiles that hold it list from, by its slot.
 // The anchor's block holds the slots of the lane's first rows, at positions
 // in it whatever their depths, so its bit is the block's, as below it.
+[[max_total_threads_per_threadgroup(BLOCK_INDEXER_SELECT_THREADS)]]
 kernel void block_indexer_select_tree(device const float *scores [[buffer(0)]],
                                       device const SplashTreeRow *tree [[buffer(1)]],
                                       device const SplashLaneRows *lane_rows [[buffer(2)]],

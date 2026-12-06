@@ -2,7 +2,8 @@
 #include "metal/kernels/common/quant_formats.h"
 
 // Fused projections (qkv|z|ab, q|k|v; ops::Linear): up to three column segments of any formats in one dispatch, so
-// the small segments do not run as dispatches of their own, on the staged and prefill tiles
+// the small segments do not run as dispatches of their own, on the register tile
+// (kernels/decode/linear_gguf_sgmatrix.metal), staged and prefill tiles
 // (kernels/shared/gguf_linear.metal) and the column tile (kernels/decode/linear_gguf_column.metal). The segments'
 // planes bind from buffer 1, three each (GGUF_SEGMENTS); the dispatch's threadgroups cover their columns in order,
 // `width` columns a threadgroup, and each threadgroup decodes its segment's planes and format.

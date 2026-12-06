@@ -313,7 +313,7 @@ void packedLanes(MetalBackend &backend, const PackedChains &chains) {
 void treeAcceptance(MetalBackend &backend, uint32_t rows) {
   using splash::ops::LaneRows;
   using splash::ops::TreeRow;
-  constexpr uint32_t kMostRows = SPLASH_TARGET_VERIFY_ROWS;
+  constexpr uint32_t kMostRows = SPLASH_QWEN_VERIFY_ROWS;
   require(rows <= kMostRows, "a tree of more rows than a verify block");
   std::mt19937 random(0x74726565);
   const auto below = [&](uint32_t bound) { return static_cast<uint32_t>(random() % bound); };
@@ -464,8 +464,8 @@ int main(int argc, char **argv) {
                           {14, 3, 0, 9, 2, 6, 0, 7},
                           {16, 5, 9, 7, 3, 7, 1, 8},
                           63,
-                          SPLASH_TARGET_VERIFY_ROWS});
-    for (const uint32_t rows : {kRows, SPLASH_TARGET_VERIFY_ROWS})
+                          SPLASH_QWEN_VERIFY_ROWS});
+    for (const uint32_t rows : {kRows, SPLASH_QWEN_VERIFY_ROWS})
       treeAcceptance(backend, rows);
     std::cout << "dflash_batch_control_metal_test: PASS\n";
     return 0;

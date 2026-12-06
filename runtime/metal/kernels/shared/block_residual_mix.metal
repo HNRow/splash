@@ -19,22 +19,9 @@ using namespace metal;
 // threadgroup memory alone: the row's states' norms and its query's weights
 // of the normalized states, then its query's output from those and the
 // states.
-// A phase takes all its sums in one pass over the columns, each thread's of
-// its columns in order, and reduces them together: each by simd_sum into
-// its own slot a simdgroup, then, past one barrier, a slot's partials added
-// by simd_sum, a simdgroup's partial a lane (block_residual_mix_total): by
-// simdgroup 0 alone for the norms and scores, whose softmax it parks past a
-// second barrier, and by every simdgroup itself for an output's squares, so
-// that every thread holds that total with no second barrier. Every query's
-// threadgroup computes the row's norms alike, so each query's output is the
-// one a threadgroup of every query computes (metal/abi/BlockResidualMix.h has
-// what a threadgroup a row took). A thread's sums live in an array of the
-// most states, every slot past the row's zero, and reach threadgroup memory
-// before the barrier, and the norms and weights live in threadgroup memory:
-// no thread keeps an array of them across a barrier (an inlined mix whose
-// threads each held a row's norms and weights through its reductions
-// computed one simdgroup's outputs wrongly, now and then, under shader
-// validation, as moe_gate_up_staged in moe_gguf.metal).
+// Each query's threadgroup computes the same row norms. The scoring and
+// output phases keep their partials, norms and weights in threadgroup memory
+// across barriers.
 constant constexpr uint kMixThreads = BLOCK_RESIDUAL_MIX_THREADS;
 constant constexpr uint kMixSimdgroups = kMixThreads / 32;
 constant constexpr uint kStates = BLOCK_RESIDUAL_MIX_MAXIMUM_STATES;
@@ -66,64 +53,7 @@ inline float block_residual_mix_query_output(BlockResidualMixRow<Current> mix, u
   return sum;
 }
 
-// Phase one: each state's inverse RMS and the query's score of it, from one
-// pass over the row's states that takes each state's squares and its dot with
-// the query, reduced together: the score of the normalized state is the dot
-// times the state's inverse RMS. Then, by simdgroup 0, the softmax of the
-// scaled scores, its lanes 0 to states - 1 parking the norms and weights
-// past a second barrier. Norms and scores apart took a pass and a reduction
-// more, and a thread's totals parked between two barriers, and thread 0's
-// softmax past a third; every simdgroup taking the softmax itself, into its
-// own copy with no second barrier, took longer on Apple10 and Apple11 (its
-// 32 copies on one core cost more than the barrier they save).
-template <class Current>
-__attribute__((noinline)) void block_residual_mix_scores(BlockResidualMixRow<Current> mix,
-                                                         device const float *query,
-                                                         constant BlockResidualMixParams &p, uint tid, uint lane,
-                                                         uint sg, threadgroup BlockResidualMixShared &shared) {
-  const uint states = mix.states();
-  // Each state's squares, then each state's dot with the query.
-  float sums[2 * kStates];
-  for (uint s = 0; s < 2 * kStates; ++s) sums[s] = 0.0f;
-  for (uint d = tid; d < p.hidden; d += kMixThreads) {
-    const float weight = query[d];
-    for (uint s = 0; s < kStates; ++s)
-      if (s < states) {
-        const float x = mix.state(s, d);
-        sums[s] += x * x;
-        sums[kStates + s] += weight * x;
-      }
-  }
-  for (uint i = 0; i < 2 * kStates; ++i) {
-    const float sum = simd_sum(sums[i]);
-    if (lane == 0) shared.partials[i * kMixSimdgroups + sg] = sum;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Simdgroup 0: the softmax of the scaled scores, block_residual_mix_softmax's.
-  if (sg == 0) {
-    float inverse[kStates], weight[kStates], maximum = -INFINITY;
-    for (uint s = 0; s < kStates; ++s) {
-      const float squares = block_residual_mix_total(shared.partials + s * kMixSimdgroups, lane);
-      const float dot = block_residual_mix_total(shared.partials + (kStates + s) * kMixSimdgroups, lane);
-      inverse[s] = rsqrt(squares / p.hidden + kRmsEpsilon);
-      weight[s] = dot * inverse[s];
-      if (s < states) maximum = max(maximum, weight[s] * p.scale);
-    }
-    float total = 0.0f;
-    for (uint s = 0; s < kStates; ++s) {
-      weight[s] = s < states ? exp(weight[s] * p.scale - maximum) : 0.0f;
-      total += weight[s];
-    }
-    for (uint s = 0; s < kStates; ++s)
-      if (lane == s) {
-        shared.inverse[s] = inverse[s];
-        shared.weights[s] = weight[s] / total;
-      }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-// Phase three of block_residual_mix: the query's output as fp32 rows; with
+// Output phase of block_residual_mix: the query's output as fp32 rows; with
 // `normalized`, each thread's columns' squares, their total past a barrier,
 // and the output, as the thread wrote it, times its inverse RMS without
 // weights into bf16 (the message gates' input normalization,
@@ -148,7 +78,7 @@ __attribute__((noinline)) void block_residual_mix_outputs(BlockResidualMixRow<Cu
   for (uint d = tid; d < p.hidden; d += kMixThreads) normalized[d] = bfloat(output[d] * inverse);
 }
 
-// Phase three of block_residual_mix_norm: the query's output's inverse RMS,
+// Output phase of block_residual_mix_norm: the query's output's inverse RMS,
 // then its normalized and weighted bf16 row.
 template <class Current>
 __attribute__((noinline)) void block_residual_mix_norm_outputs(BlockResidualMixRow<Current> mix,
@@ -178,6 +108,7 @@ __attribute__((noinline)) void block_residual_mix_norm_outputs(BlockResidualMixR
 // mix's queries then the second's). Without a second mix its slots bind the
 // first's, and without normalized outputs those slots the outputs.
 template <class Current>
+[[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void block_residual_mix(device const bfloat *stack0 [[buffer(0)]], device const Current *current0 [[buffer(1)]],
                                device const float *queries0 [[buffer(2)]], device float *output0 [[buffer(3)]],
                                device bfloat *normalized0 [[buffer(4)]], device const bfloat *stack1 [[buffer(5)]],
@@ -194,7 +125,8 @@ kernel void block_residual_mix(device const bfloat *stack0 [[buffer(0)]], device
   const BlockResidualMixRow<Current> mix{(m ? stack1 : stack0) + ulong(row) * p.hidden,
                                          (m ? current1 : current0) + ulong(row) * p.hidden, p.stack, p.stack_plane};
   const ulong out = (ulong(row) * p.queries + q) * p.hidden;
-  block_residual_mix_scores(mix, (m ? queries1 : queries0) + ulong(q) * p.hidden, p, tid, lane, sg, shared);
+  block_residual_mix_normalized_scores<kMixThreads, 1>(
+      mix, (m ? queries1 : queries0) + ulong(q) * p.hidden, 1, p, tid, lane, sg, shared);
   block_residual_mix_outputs(mix, (m ? output1 : output0) + out,
                              mixes.normalized ? (m ? normalized1 : normalized0) + out : nullptr, p, tid, lane, sg,
                              shared);
@@ -206,6 +138,7 @@ kernel void block_residual_mix(device const bfloat *stack0 [[buffer(0)]], device
 // hyper-connection mix (shared/hyper_connection.metal). Unused norm and
 // output slots bind the first. Grid: (rows, queries).
 template <class Current>
+[[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void block_residual_mix_norm(device const bfloat *stack [[buffer(0)]],
                                     device const Current *current [[buffer(1)]],
                                     device const float *queries [[buffer(2)]], device const float *norm0 [[buffer(3)]],
@@ -222,7 +155,8 @@ kernel void block_residual_mix_norm(device const bfloat *stack [[buffer(0)]],
   if (row >= p.rows || q >= p.queries || q >= kNorms) return;
   const BlockResidualMixRow<Current> mix{stack + ulong(row) * p.hidden, current + ulong(row) * p.hidden, p.stack,
                                          p.stack_plane};
-  block_residual_mix_scores(mix, queries + ulong(q) * p.hidden, p, tid, lane, sg, shared);
+  block_residual_mix_normalized_scores<kMixThreads, 1>(
+      mix, queries + ulong(q) * p.hidden, 1, p, tid, lane, sg, shared);
   device const float *norm = q == 0 ? norm0 : q == 1 ? norm1 : norm2;
   device bfloat *output = q == 0 ? output0 : q == 1 ? output1 : output2;
   block_residual_mix_norm_outputs(mix, norm, output + ulong(row) * p.hidden, p, tid, lane, sg, shared);
@@ -237,6 +171,7 @@ kernel void block_residual_mix_norm(device const bfloat *stack [[buffer(0)]],
 // message gate reads), Norm true as block_residual_mix_norm (`norm` its
 // norm, `normalized` its bf16 rows). Grid: (rows, 1).
 template <bool Norm>
+[[max_total_threads_per_threadgroup(BLOCK_RESIDUAL_MIX_THREADS)]]
 kernel void block_residual_mix_convolved(
     device const bfloat *stack [[buffer(0)]], device float *current [[buffer(1)]],
     device const float *queries [[buffer(2)]], device float *out [[buffer(3)]], device const float *norm [[buffer(4)]],
@@ -263,7 +198,7 @@ kernel void block_residual_mix_convolved(
         taps, residual, current, layout[s], tree, tape, c, row, tid);
   const BlockResidualMixRow<float> mix{stack + ulong(row) * p.hidden, current + ulong(row) * p.hidden, p.stack,
                                        p.stack_plane};
-  block_residual_mix_scores(mix, queries, p, tid, lane, sg, shared);
+  block_residual_mix_normalized_scores<kMixThreads, 1>(mix, queries, 1, p, tid, lane, sg, shared);
   const ulong at = ulong(row) * p.hidden;
   if (Norm) {
     block_residual_mix_norm_outputs(mix, norm, normalized + at, p, tid, lane, sg, shared);

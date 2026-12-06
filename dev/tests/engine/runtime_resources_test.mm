@@ -1404,7 +1404,7 @@ void testADraftlessModelDecodes(const char *metallibPath) {
   bool captured = false;
   log = test::capturedStderr([&] {
     for (uint32_t lane = 0; lane < 2; ++lane) {
-      ModelRequest request{.id = ids[lane], .prompt = prompt, .maxNewTokens = 64};
+      ModelRequest request{.id = ids[lane], .prompt = prompt, .maxNewTokens = 64, .flags = RequestIgnoreEndOfSequence};
       if (lane) request.sampling.temperature = 1.0F;
       executor.beginColdRequest(request, lane);
       ModelBatchItem chunk{.requestId = ids[lane], .tokenCount = tokens, .pageTable = pages[lane],

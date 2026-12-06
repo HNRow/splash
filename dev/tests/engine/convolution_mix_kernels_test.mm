@@ -973,7 +973,7 @@ void normEpilogueTest(MetalBackend &backend) {
 // The precision kernels' parameters (mix_conv_precision_test.metal).
 struct MixPrecisionParams {
   BlockResidualMixParams mix;
-  uint32_t onePass;
+  uint32_t production;
 };
 struct ConvPrecisionParams {
   uint32_t channels, ordered;
@@ -1001,12 +1001,12 @@ void mixConvPrecisionTest(MetalBackend &backend) {
     const BlockResidualMixParams p{rows, hidden, stack, 1, rows * hidden,
                                    static_cast<float>(1.0 / std::sqrt(double(hidden)))};
     double maxError[2]{}, meanError[2]{}, maxWeight[2]{};
-    for (const uint32_t onePass : {0u, 1u}) {
+    for (const uint32_t production : {0u, 1u}) {
       const MetalBuffer weights = scratch(backend, size_t{rows} * BLOCK_RESIDUAL_MIX_MAXIMUM_STATES * 4),
                         output = scratch(backend, size_t{rows} * hidden * 4);
       CommandGraph graph;
       graph.add("mix_precision_test", {stackBuffer, current, query, weights, output},
-                MixPrecisionParams{p, onePass}, {rows, 1, 1}, {BLOCK_RESIDUAL_MIX_THREADS, 1, 1});
+                MixPrecisionParams{p, production}, {rows, 1, 1}, {BLOCK_RESIDUAL_MIX_THREADS, 1, 1});
       run(backend, graph);
       const auto got = download<float>(output, size_t{rows} * hidden);
       const auto gotWeights = download<float>(weights, size_t{rows} * BLOCK_RESIDUAL_MIX_MAXIMUM_STATES);
@@ -1017,8 +1017,8 @@ void mixConvPrecisionTest(MetalBackend &backend) {
         const double rms = std::sqrt(squares / hidden);
         for (uint32_t d = 0; d < hidden; ++d) {
           const double error = std::fabs(got[size_t{r} * hidden + d] - want[d]) / std::max(std::fabs(want[d]), rms);
-          maxError[onePass] = std::max(maxError[onePass], error);
-          meanError[onePass] += error / (double(rows) * hidden);
+          maxError[production] = std::max(maxError[production], error);
+          meanError[production] += error / (double(rows) * hidden);
         }
         // The fp64 weights of the row's states.
         const uint32_t states = stack + 1;
@@ -1036,7 +1036,7 @@ void mixConvPrecisionTest(MetalBackend &backend) {
         double total = 0;
         for (double &v : scores) total += (v = std::exp(v - top));
         for (uint32_t s = 0; s < states; ++s)
-          maxWeight[onePass] = std::max(maxWeight[onePass],
+          maxWeight[production] = std::max(maxWeight[production],
                                         std::fabs(gotWeights[size_t{r} * BLOCK_RESIDUAL_MIX_MAXIMUM_STATES + s] -
                                                   scores[s] / total) / (scores[s] / total));
       }
@@ -1076,7 +1076,7 @@ void mixConvPrecisionTest(MetalBackend &backend) {
                 convMean[0], convMax[1], convMean[1]);
     noWorse &= convMax[1] <= 1.1 * convMax[0] + 1e-9 && convMean[1] <= 1.1 * convMean[0] + 1e-12;
   }
-  check(noWorse, "the mix's one-pass scores and the convolution's ordered sums no less accurate against fp64 than "
+  check(noWorse, "the mix's production scores and the convolution's ordered sums no less accurate against fp64 than "
                  "1.7.4's, at magnitudes 1e-3 to 1e3");
 }
 
