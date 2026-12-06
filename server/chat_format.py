@@ -32,6 +32,15 @@ DEEPSEEK_IMAGE = "<｜deepseek_image｜>"
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
+def named_effort(name):
+    """The one of the REASONING_EFFORTS that a request or the CLI names by
+    `name`, None where it names no effort. "off" is "none": Qwen4's template names
+    it so, and SGLang takes it."""
+    if name == "off":
+        return "none"
+    return name if name in REASONING_EFFORTS else None
+
+
 @dataclass(frozen=True, kw_only=True)
 class ToolCallSyntax:
     """How a family's chat template lays a tool call out between call_tag
@@ -426,8 +435,9 @@ QWEN = ChatFormat(
     reasoning_switch=True,
     calls_end_reasoning=True,
     message_boundary="<|im_end|>",
-    # A tool result is a user turn.
-    turn_openings=("<|im_start|>user", "<|im_start|>assistant"),
+    # Qwen3.x's templates render a tool result in a user turn, Qwen4's in a
+    # turn of its own.
+    turn_openings=("<|im_start|>user", "<|im_start|>assistant", "<|im_start|>tool"),
     image_pad="<|image_pad|>",
 )
 # Flint's: <|end_of_text|> and the role tokens <|user|>, <|observation|> and
