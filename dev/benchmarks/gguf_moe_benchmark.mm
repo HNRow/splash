@@ -123,7 +123,7 @@ int timing(MetalBackend &backend, const MoeShape &shape, uint32_t rounds, bool i
           ? backend.allocateBuffer(uint64_t{E} * sizeof(float), BufferStorage::Shared, "selection-bias")
           : MetalBuffer{};
   if (selectionBias) std::memset(selectionBias.contents(), 0, uint64_t{E} * sizeof(float));
-  BlockMoeWeights gguf{routerSegment, sharedGateSegment, selectionBias,
+  BlockMoeWeights gguf{routerSegment, sharedGateSegment, selectionBias, MetalBuffer{},
                        {planes(gateUpFormat, E * I, H), planes(sharedFormat, shape.sharedSlices * I, H)},
                        {planes(gateUpFormat, E * I, H), planes(sharedFormat, shape.sharedSlices * I, H)},
                        {planes(downFormat, E * H, I), planes(sharedFormat, shape.sharedSlices * H, I)},
