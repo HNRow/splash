@@ -312,6 +312,52 @@ void manifoldHyperTest(MetalBackend &backend, uint32_t rows) {
         at + "streams after the sublayer within 1e-6 of their terms (" + scientific(streamError) + ")");
 }
 
+// 功能：校验 addPostPreNorm（大批量融合核）与 addPost 后接 addPreNorm 逐比特一致。
+// 参数：backend Metal 后端；rows 行数（>= 128 才走融合核）。
+// 返回值：无。
+void manifoldHyperFusionTest(MetalBackend &backend, uint32_t rows) {
+  std::mt19937 rng(97 + rows);
+  std::vector<float> streams(size_t(rows) * kWidth);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t s = 0; s < kStreams; ++s) {
+      const std::vector<float> values = randoms(rng, kHidden, 0.5f * float(1u << s));
+      std::copy(values.begin(), values.end(), streams.begin() + size_t(r) * kWidth + size_t(s) * kHidden);
+    }
+  const std::vector<float> fn = randoms(rng, size_t(kMixes) * kWidth, 1.0f / std::sqrt(float(kWidth)));
+  const std::vector<float> scale{0.8f, 1.3f, 0.6f};
+  const std::vector<float> base = randoms(rng, kMixes, 0.5f);
+  const std::vector<float> norm = randoms(rng, kHidden, 1.0f);
+  std::vector<uint16_t> branch(size_t(rows) * kHidden);
+  for (uint16_t &v : branch) v = bf16(std::normal_distribution<float>(0.0f, 2.0f)(rng));
+  const uint64_t chunkBytes = ops::ManifoldHyperConnection::mixScratchBytes(kShape, rows);
+  MetalBuffer streamBuffer = upload(backend, streams), fnBuffer = upload(backend, fn),
+              chunks = scratch(backend, chunkBytes);
+  const std::string at = "manifold hyper-connection fusion, " + std::to_string(rows) + " rows: ";
+
+  // 两份相同初始流：一份分步，一份融合；mixes 取自同一次混合。
+  MetalBuffer scaleBuffer = upload(backend, scale), baseBuffer = upload(backend, base),
+              normBuffer = upload(backend, norm), branchBuffer = upload(backend, branch);
+  MetalBuffer mixes = scratch(backend, uint64_t{rows} * kMixes * sizeof(float));
+  CommandGraph finish;
+  ops::ManifoldHyperConnection::addMix(finish, streamBuffer, fnBuffer, scaleBuffer, baseBuffer, chunks, mixes, kShape,
+                                       rows);
+  run(backend, finish);
+  MetalBuffer split = upload(backend, streams), fused = upload(backend, streams);
+  MetalBuffer splitInput = scratch(backend, uint64_t{rows} * kHidden * sizeof(uint16_t)),
+              fusedInput = scratch(backend, uint64_t{rows} * kHidden * sizeof(uint16_t));
+  CommandGraph graph;
+  ops::ManifoldHyperConnection::addPost(graph, split, branchBuffer, mixes, kShape, rows);
+  ops::ManifoldHyperConnection::addPreNorm(graph, split, mixes, normBuffer, splitInput, kShape, rows);
+  ops::ManifoldHyperConnection::addPostPreNorm(graph, fused, branchBuffer, mixes, normBuffer, fusedInput, kShape,
+                                               rows);
+  run(backend, graph);
+  check(download<float>(split, size_t(rows) * kWidth) == download<float>(fused, size_t(rows) * kWidth),
+        at + "fused post streams bit-identical to post");
+  check(download<uint16_t>(splitInput, size_t(rows) * kHidden) ==
+            download<uint16_t>(fusedInput, size_t(rows) * kHidden),
+        at + "fused next-sublayer input bit-identical to pre norm");
+}
+
 // DeepSeek-V4.1-Flash's router: 384 experts, the top 6 by sqrt(softplus)
 // plus the selection bias, weights scaled by 1.5, and one ungated shared
 // expert slice; a narrower input than the model's 5120 keeps the router's
@@ -2088,7 +2134,7 @@ void bench(MetalBackend &backend) {
     return upload(backend, v);
   };
   const auto floatBuffer = [&](size_t n, float scale) { return upload(backend, randoms(rng, n, scale)); };
-  for (uint32_t rows : {1u, 6u, 8u, 16u, 64u, 256u, 1024u}) {
+  for (uint32_t rows : {1u, 6u, 8u, 16u, 64u, 256u, 1024u, 4096u}) {
     const std::string at = std::to_string(rows) + (rows == 1 ? " row" : " rows");
     MetalBuffer streams = floatBuffer(size_t(rows) * kWidth, 1.0f), fn = floatBuffer(size_t(kMixes) * kWidth, 0.007f);
     MetalBuffer scale = upload(backend, std::vector<float>{0.8f, 1.3f, 0.6f}), base = floatBuffer(kMixes, 0.5f),
@@ -2106,6 +2152,9 @@ void bench(MetalBackend &backend) {
             {MHC_THREADS, 1, 1});
     }) << " us, finish pass: " << microseconds(backend, [&](CommandGraph &g) {
       g.add("mhc_mix_finish", {chunks, scale, base, mixes}, mixParams, {rows, 1, 1}, {32, 1, 1});
+    }) << " us\n";
+    std::cout << "  fused post + pre norm: " << microseconds(backend, [&](CommandGraph &g) {
+      ops::ManifoldHyperConnection::addPostPreNorm(g, streams, branch, mixes, norm, input, kShape, rows);
     }) << " us\n";
     std::cout << "mhc pre norm + post, " << at << ": " << microseconds(backend, [&](CommandGraph &g) {
       ops::ManifoldHyperConnection::addPreNorm(g, streams, mixes, norm, input, kShape, rows);
@@ -2385,6 +2434,7 @@ int main(int argc, const char *argv[]) {
       }
       // One row, a mix threadgroup's rows exactly and across groups.
       for (uint32_t rows : {1u, 3u, 4u, 5u, 9u}) manifoldHyperTest(backend, rows);
+      for (uint32_t rows : {1u, 13u, 128u, 131u}) manifoldHyperFusionTest(backend, rows);
       for (uint32_t rows : {1u, 8u, 33u}) routerTest(backend, rows);
       // A decode row's full keys; a row of its own latent alone; a verify
       // step's and a prefill chunk's rows of every count.

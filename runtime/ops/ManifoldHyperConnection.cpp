@@ -2,13 +2,17 @@
 
 #include "ops/BufferExtent.hpp"
 
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace splash::ops {
 namespace {
 
 constexpr uint32_t kThreads = MHC_THREADS;
+// 单行流式核（含融合核）的行数下限（预填充大批量）。
+constexpr uint32_t kWideRows = 128;
 
 void requireShape(ManifoldHyperShape shape, uint32_t rows) {
   if (!rows || !shape.hidden || shape.hidden > MHC_MAX_HIDDEN || !shape.iterations)
@@ -112,7 +116,7 @@ void ManifoldHyperConnection::addPost(metal::CommandGraph &graph, metal::MetalBu
   requireBytes(branch, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "manifold hyper-connection output");
   requireMixes(mixes, rows);
   if (shape.hidden % 4 == 0) {
-    if (rows >= 128u) {
+    if (rows >= kWideRows) {
       graph.add("mhc_post_vec4_row", {std::move(streams), std::move(branch), std::move(mixes)}, params(shape, rows),
                 {rows, 1, 1}, {kThreads, 1, 1});
       return;
@@ -125,6 +129,40 @@ void ManifoldHyperConnection::addPost(metal::CommandGraph &graph, metal::MetalBu
   }
   graph.add("mhc_post", {std::move(streams), std::move(branch), std::move(mixes)}, params(shape, rows),
             {rows, (shape.hidden + kThreads - 1) / kThreads, 1}, {kThreads, 1, 1});
+}
+
+// 功能：子层后残差更新并接下一子层前混合 RMSNorm；大批量且 hidden 为 4 的倍数时单核融合（每行只读一次四流），
+//      否则依次派发 addPost 与 addPreNorm。两种路径逐比特一致。
+// 参数：graph 计算图；streams 流形状态；branch 子层输出；mixes 混合权重；norm 下一子层归一化权重；
+//      output 下一子层输入；shape 形状参数；rows 行数。
+// 返回值：无。
+void ManifoldHyperConnection::addPostPreNorm(metal::CommandGraph &graph, metal::MetalBuffer streams,
+                                             metal::MetalBuffer branch, metal::MetalBuffer mixes,
+                                             metal::MetalBuffer norm, metal::MetalBuffer output,
+                                             ManifoldHyperShape shape, uint32_t rows) {
+  if (shape.hidden % 4 != 0 || rows < kWideRows || !postPreNormFusionEnabled()) {
+    addPost(graph, streams, std::move(branch), mixes, shape, rows);
+    addPreNorm(graph, std::move(streams), std::move(mixes), std::move(norm), std::move(output), shape, rows);
+    return;
+  }
+  requireShape(shape, rows);
+  requireStreams(streams, shape, rows);
+  requireBytes(branch, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "manifold hyper-connection output");
+  requireMixes(mixes, rows);
+  requireBytes(norm, uint64_t{shape.hidden} * sizeof(float), "manifold hyper-connection norm");
+  requireBytes(output, uint64_t{rows} * shape.hidden * sizeof(uint16_t), "manifold hyper-connection input");
+  graph.add("mhc_post_pre_norm_vec4_row",
+            {std::move(streams), std::move(branch), std::move(mixes), std::move(norm), std::move(output)},
+            params(shape, rows), {rows, 1, 1}, {kThreads, 1, 1});
+}
+
+// 功能：融合开关，默认开启；SPLASH_MHC_POST_PRE_NORM=0 关闭（用于对照与回退）。
+bool ManifoldHyperConnection::postPreNormFusionEnabled() noexcept {
+  static const bool enabled = [] {
+    const char *value = std::getenv("SPLASH_MHC_POST_PRE_NORM");
+    return !value || std::string_view(value) != "0";
+  }();
+  return enabled;
 }
 
 } // namespace splash::ops

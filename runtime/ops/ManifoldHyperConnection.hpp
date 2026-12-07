@@ -57,6 +57,13 @@ struct ManifoldHyperConnection final {
   // `mixes`.
   static void addPost(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer branch,
                       metal::MetalBuffer mixes, ManifoldHyperShape shape, uint32_t rows);
+  // addPost then addPreNorm on the same `mixes` (its pre weights feed the
+  // next sublayer), fused into one pass over the streams for large batches.
+  static void addPostPreNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer branch,
+                             metal::MetalBuffer mixes, metal::MetalBuffer norm, metal::MetalBuffer output,
+                             ManifoldHyperShape shape, uint32_t rows);
+  // 融合开关（SPLASH_MHC_POST_PRE_NORM=0 关闭）。
+  [[nodiscard]] static bool postPreNormFusionEnabled() noexcept;
 };
 
 } // namespace splash::ops

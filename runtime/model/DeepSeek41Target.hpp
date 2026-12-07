@@ -137,7 +137,8 @@ private:
                     uint32_t index, std::span<const Rows> sequences, uint32_t rows,
                     const metal::MetalBuffer &normalized, const metal::MetalBuffer &previousMixes,
                     std::span<const SplashKvLayer> kvLayers, uint32_t rowOffset = 0,
-                    bool skipCompressor = false) const;
+                    bool skipCompressor = false, const metal::MetalBuffer *ffnNorm = nullptr,
+                    bool inputReady = false) const;
   // A decode step's forward (addPrefill with a decode chunk).
   [[nodiscard]] std::vector<metal::MetalBuffer> addDecode(metal::CommandGraph &graph,
                                                           const QwenTargetPrefillChunk &chunk,

@@ -1103,7 +1103,8 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
                                     uint32_t rows, const metal::MetalBuffer &normalized,
                                     const metal::MetalBuffer &previousMixes,
                                     std::span<const SplashKvLayer> kvLayers, uint32_t rowOffset,
-                                    bool skipCompressor) const {
+                                    bool skipCompressor, const metal::MetalBuffer *ffnNorm,
+                                    bool inputReady) const {
   const DeepSeek41Layout &layout = weights_.layout;
   const DeepSeek41LayerWeights &layer = weights_.layers[index];
   const bool compressed = DeepSeek41Dimensions::has(d_.compressedLayers, index);
@@ -1124,8 +1125,10 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
       rowOffset ? rowsOf<uint32_t>(s.kept, rowOffset, rows, d_.candidateTopBlocks) : s.kept;
   ops::ManifoldHyperConnection::addMix(graph, streamsView, layer.attentionMix.fn, layer.attentionMix.scale,
                                        layer.attentionMix.base, s.mixChunks, attnMixView, mhc_, rows);
-  ops::ManifoldHyperConnection::addPreNorm(graph, streamsView, prevMixView, layer.attentionNorm.buffer, normalized,
-                                           mhc_, rows);
+  // inputReady：上一层 FFN 残差更新已融合写入本层注意力输入（addPostPreNorm）。
+  if (!inputReady)
+    ops::ManifoldHyperConnection::addPreNorm(graph, streamsView, prevMixView, layer.attentionNorm.buffer, normalized,
+                                             mhc_, rows);
   // The rows' latents, normed, rotated at their positions and rounded to
   // FP8; a decode step keeps every layer's for its commit.
   const metal::MetalBuffer latents =
@@ -1282,7 +1285,12 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
         ops::LatentAttention::addRingUpdate(graph, before, step, ring(capture.auxiliary, index), {},
                                             sequence.committed, capture.row, window);
     }
-  ops::ManifoldHyperConnection::addPost(graph, streamsView, s.branch, attnMixView, mhc_, rows);
+  // 给出 ffnNorm 时，残差更新与 FFN 前混合 RMSNorm 合并（同一 attnMix 的 pre 权重），FFN 输入写回 normalized。
+  if (ffnNorm)
+    ops::ManifoldHyperConnection::addPostPreNorm(graph, streamsView, s.branch, attnMixView, *ffnNorm, normalized,
+                                                 mhc_, rows);
+  else
+    ops::ManifoldHyperConnection::addPost(graph, streamsView, s.branch, attnMixView, mhc_, rows);
 }
 
 void DeepSeek41Target::addStreamCapture(metal::CommandGraph &graph, const metal::MetalBuffer &streams, uint32_t slot,
@@ -1466,9 +1474,27 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
       }
     }
   }
+  // 上一层 FFN 残差更新是否已融合写出本层注意力输入（各分块 normalized）。
+  bool attentionInputReady = false;
   for (uint32_t index = layers.first; index < layers.end; ++index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
     const bool inDecoder = index >= decoderStart;
+    const bool inputReady = std::exchange(attentionInputReady, false);
+    // 本层 FFN 残差更新可融合下一层注意力前混合 RMSNorm 的条件：下一层在本次范围内、行集不变（非解码起始层），
+    // 且两者之间不改写或读取流（无 Engram 门控与隐状态捕获）。
+    const uint32_t next = index + 1;
+    const bool fuseNext = next < layers.end && next != decoderStart && !weights_.layers[next].engram &&
+                          !geometry_.captureSlot(next);
+    const auto addFfnPost = [&](const metal::MetalBuffer &streamsView, const metal::MetalBuffer &ffnOutView,
+                                const metal::MetalBuffer &ffnMixView, const metal::MetalBuffer &normView,
+                                uint32_t activeRows) {
+      if (fuseNext)
+        ops::ManifoldHyperConnection::addPostPreNorm(graph, streamsView, ffnOutView, ffnMixView,
+                                                     weights_.layers[next].attentionNorm.buffer, normView, mhc_,
+                                                     activeRows);
+      else
+        ops::ManifoldHyperConnection::addPost(graph, streamsView, ffnOutView, ffnMixView, mhc_, activeRows);
+    };
     // 在解码层起始处（第 20 层）：若任一分块触发 CED 跳过或尾部裁剪，按分块升序全量执行层 20 压缩器，
     // 确保多块链式 openGroup 状态传递严格有序，且全部 token 的全局压缩 KV 均在解码注意力前写入。
     if (index == decoderStart && layer.compressor && anyCedCompress) {
@@ -1527,17 +1553,14 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
       const bool skipComp = index == decoderStart && anyCedCompress;
       addAttention(graph, s, chunk.buffers.linearScratch, false, index,
                    inDecoder ? decoderSequences[c] : sequences[c], activeRows, normView,
-                   index ? s.ffnMixes : firstMixes_, kvLayers, rowOff, skipComp);
+                   index ? s.ffnMixes : firstMixes_, kvLayers, rowOff, skipComp, &layer.ffnNorm.buffer, inputReady);
       const metal::MetalBuffer streamsView =
           rowOff ? rowsOf<float>(s.streams, rowOff, activeRows, MHC_STREAMS * hidden) : s.streams;
-      const metal::MetalBuffer attnMixView =
-          rowOff ? rowsOf<float>(s.attentionMixes, rowOff, activeRows, MHC_MIXES) : s.attentionMixes;
       const metal::MetalBuffer ffnMixView =
           rowOff ? rowsOf<float>(s.ffnMixes, rowOff, activeRows, MHC_MIXES) : s.ffnMixes;
+      // FFN 前混合 RMSNorm 已在注意力残差更新中写入 normView（addPostPreNorm）。
       ops::ManifoldHyperConnection::addMix(graph, streamsView, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
                                            s.mixChunks, ffnMixView, mhc_, activeRows);
-      ops::ManifoldHyperConnection::addPreNorm(graph, streamsView, attnMixView, layer.ffnNorm.buffer, normView, mhc_,
-                                               activeRows);
       if (useGroupedMoe) {
         ops::RowCopy::add(graph, normView, {0, hidden, 0}, groupedMoeInput_, {groupRowOffsets[c], hidden, 0},
                           activeRows, hidden);
@@ -1569,8 +1592,11 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
             rowsOf<uint16_t>(groupedMoeOutput_, groupRowOffsets[c], activeRows, hidden);
         const metal::MetalBuffer ffnMixView =
             rowOff ? rowsOf<float>(s.ffnMixes, rowOff, activeRows, MHC_MIXES) : s.ffnMixes;
-        ops::ManifoldHyperConnection::addPost(graph, streamsView, ffnOutView, ffnMixView, mhc_, activeRows);
+        const metal::MetalBuffer &normalized = chunks[c].buffers.normalized;
+        addFfnPost(streamsView, ffnOutView, ffnMixView, rowOff ? fromRow(normalized, rowOff, hidden, 2) : normalized,
+                   activeRows);
       }
+      attentionInputReady = fuseNext;
       continue;
     }
     // A streamed block's load of the union of the chunks' experts, the first
@@ -1603,8 +1629,11 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
           rowOff ? fromRow(s.ffnOut, rowOff, hidden, 2) : s.ffnOut;
       const metal::MetalBuffer ffnMixView =
           rowOff ? rowsOf<float>(s.ffnMixes, rowOff, activeRows, MHC_MIXES) : s.ffnMixes;
-      ops::ManifoldHyperConnection::addPost(graph, streamsView, ffnOutView, ffnMixView, mhc_, activeRows);
+      const metal::MetalBuffer &normalized = chunks[c].buffers.normalized;
+      addFfnPost(streamsView, ffnOutView, ffnMixView, rowOff ? fromRow(normalized, rowOff, hidden, 2) : normalized,
+                 activeRows);
     }
+    attentionInputReady = fuseNext;
   }
   std::vector<metal::MetalBuffer> outputs;
   if (layers.end != layout.layers) return outputs;

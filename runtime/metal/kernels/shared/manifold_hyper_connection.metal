@@ -355,3 +355,74 @@ kernel void mhc_post_vec4_row(device float4 *streams [[buffer(0)]],
     x[3u * hidden4 + d4] = out[3];
   }
 }
+
+// 功能：大批量（rows >= 128）融合子层后残差更新与下一子层的前混合 RMSNorm：每行只读一次四流，
+//      与 mhc_post_vec4_row 后接 mhc_pre_norm_vec4（同一 mixes 的 pre 权重）逐比特一致。
+//      线程到列的划分与两核相同（d4 = tid + i * kThreads），平方和归约顺序亦相同。
+// 参数：streams 流形状态（原地更新）；branch 子层输出；mixes 混合权重（post/comb 用于残差，pre 用于下一子层输入）；
+//      norm 下一子层 RMSNorm 权重；output 下一子层输入（bf16）；p 形状参数；row/tid/lane/sg 线程坐标。
+// 返回值：无。
+kernel void mhc_post_pre_norm_vec4_row(device float4 *streams [[buffer(0)]],
+                                       device const bfloat4 *branch [[buffer(1)]],
+                                       device const float *mixes [[buffer(2)]],
+                                       device const float4 *norm [[buffer(3)]],
+                                       device bfloat4 *output [[buffer(4)]],
+                                       constant ManifoldHyperParams &p [[buffer(5)]],
+                                       uint row [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float m_tg[kMixes];
+  threadgroup float partials[kSimdgroups];
+  if (row >= p.rows) return;
+  if (tid < kMixes) m_tg[tid] = mixes[ulong(row) * kMixes + tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float p0 = m_tg[0], p1 = m_tg[1], p2 = m_tg[2], p3 = m_tg[3];
+  float post_w[kStreams];
+  float comb_w[kStreams][kStreams];
+  for (uint j = 0; j < kStreams; ++j) {
+    post_w[j] = m_tg[kStreams + j];
+    for (uint i = 0; i < kStreams; ++i) comb_w[i][j] = m_tg[kComb + i * kStreams + j];
+  }
+  const uint hidden4 = p.hidden >> 2;
+  device float4 *x = streams + ulong(row) * kStreams * hidden4;
+  device const bfloat4 *br = branch + ulong(row) * hidden4;
+  float4 values[MHC_MAX_HIDDEN / (4u * kThreads)];
+  float4 sq = 0.0f;
+  for (uint d4 = tid, k = 0; d4 < hidden4; d4 += kThreads, ++k) {
+    const float4 b = float4(br[d4]);
+    const float4 r0 = x[d4];
+    const float4 r1 = x[hidden4 + d4];
+    const float4 r2 = x[2u * hidden4 + d4];
+    const float4 r3 = x[3u * hidden4 + d4];
+    float4 out[kStreams];
+    for (uint j = 0; j < kStreams; ++j) {
+      float4 v = post_w[j] * b;
+      v = fma(comb_w[0][j], r0, v);
+      v = fma(comb_w[1][j], r1, v);
+      v = fma(comb_w[2][j], r2, v);
+      v = fma(comb_w[3][j], r3, v);
+      out[j] = v;
+    }
+    x[d4] = out[0];
+    x[hidden4 + d4] = out[1];
+    x[2u * hidden4 + d4] = out[2];
+    x[3u * hidden4 + d4] = out[3];
+    // 下一子层输入：按 mhc_pre_norm_vec4 的同一顺序对新四流做 pre 加权求和。
+    float4 v = p0 * out[0];
+    v = fma(p1, out[1], v);
+    v = fma(p2, out[2], v);
+    v = fma(p3, out[3], v);
+    values[k] = v;
+    sq = fma(v, v, sq);
+  }
+  const float squares = simd_sum((sq.x + sq.y) + (sq.z + sq.w));
+  if (lane == 0) partials[sg] = squares;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = 0.0f;
+  for (uint g = 0; g < kSimdgroups; ++g) total += partials[g];
+  const float inverse = rsqrt(total / float(p.hidden) + p.norm_epsilon);
+  device bfloat4 *out = output + ulong(row) * hidden4;
+  for (uint d4 = tid, k = 0; d4 < hidden4; d4 += kThreads, ++k)
+    out[d4] = bfloat4(values[k] * inverse * norm[d4]);
+}
