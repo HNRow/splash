@@ -951,6 +951,18 @@ double int8ActivationError(const float *x, const float *w, uint32_t K) {
   return error;
 }
 
+// 功能：判断本进程是否开启了 Metal shader 校验（MTL_SHADER_VALIDATION=1）。
+// 返回值：开启时为 true。开校验时 M5 的 int8 NAX 片段（matmul2d）偶发算错：gate 读成 0、一个 simdgroup 的 32 列整块乱值，
+// 不开校验数千次全部逐位一致（2026-12-08 M5 Ultra 实测）。因此开校验只查越界与派发结构，int8 段的数值与逐位检查由不开校验的
+// `<test> <metallib> int8` 运行负责（dev/native.mk test-engine-metal）。
+bool shaderValidation() {
+  static const bool on = [] {
+    const char *value = std::getenv("MTL_SHADER_VALIDATION");
+    return value && std::string_view(value) == "1";
+  }();
+  return on;
+}
+
 // One plan's run checked against the fp64 model, gate and up in one pass on the staged tiles or apart on the int8
 // passes (each pass then inside the int8 rule's interval too); returns its output rows and the tile kinds of its
 // routes.
@@ -1007,6 +1019,12 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
   require(int8 ? validInt8 : gateUpPasses == 1 && downPasses == 1,
           label + (int8 ? ": the int8 passes are not gate/up and down" :
                           ": gate and up do not run in one pass before down"));
+  // 开校验时 int8 片段的数值不可信（见 shaderValidation），越界已由校验层在上面那次运行中检查，这里跳过数值与逐位比较。
+  if (int8 && shaderValidation()) {
+    MoeRun result{std::vector<uint16_t>(uint64_t{rows} * kHidden), columnRoutes(b.moe.scratch, plan, label)};
+    std::memcpy(result.output.data(), output, result.output.size() * 2);
+    return result;
+  }
   for (uint32_t r = 0; r < rows; ++r) {
     const float *x = b.input.data() + uint64_t{r} * kHidden;
     // Routes: the fp64 top-k by descending key, ascending id, the key the
@@ -1451,6 +1469,9 @@ int int8Experts(MetalBackend &backend) {
   if (!runs)
     printf("int8 passes: not run here (the device's family does not run the int8 prefill tile); every plan keeps the "
            "staged passes\n");
+  if (runs && shaderValidation())
+    printf("int8 passes: shader validation on, so bounds and dispatch structure only; values and bitwise checks run "
+           "without it (int8 mode)\n");
   Buffers b;
   b.input = activations(uint64_t{kMaximumRows} * kHidden);
   b.residual = activations(uint64_t{kMaximumRows} * kHidden);
@@ -1511,7 +1532,7 @@ int int8Experts(MetalBackend &backend) {
           widest = result;
           continue;
         }
-        if (on && takes && runs) {
+        if (on && takes && runs && !shaderValidation()) {
           // Every row of a narrower chunk is the widest chunk's, bitwise, whatever tiles its routes ran.
           for (uint32_t r = 0; r < rows; ++r, ++compared)
             if (!std::equal(result.output.begin() + uint64_t{r} * kHidden,

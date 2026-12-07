@@ -728,6 +728,8 @@ verify-build-identity: $(TARGET) $(BUILD_ID_HEADER) $(BUILD_ID_STAMP)
 # past host-sized scratch fails here instead of corrupting memory under the
 # real model. (The API debug layer is not enabled: it misestimates the 32-row
 # prefill kernels' threadgroup memory, which Metal itself reports as 32768.)
+# 开 shader 校验时 M5 的 int8 NAX 片段（matmul2d）偶发算错，不开校验数千次全部逐位一致；gguf-moe* 带校验的运行
+# 只查 int8 段的越界与派发结构，数值与逐位检查由紧随其后的不带校验 `int8` 运行负责（gguf_moe_test.mm shaderValidation）。
 METAL_TEST_ENV := MTL_SHADER_VALIDATION=1
 test-engine: test-engine-cpu test-engine-metal
 
@@ -817,6 +819,11 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_GGUF_MOE_SIGMOID) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_MOE_BIASED) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_MOE_DEEPSEEK) $(TEST_PRODUCTION_LIB)
+	$(TEST_GGUF_MOE) $(TEST_PRODUCTION_LIB) int8
+	$(TEST_GGUF_MOE_E512) $(TEST_PRODUCTION_LIB) int8
+	$(TEST_GGUF_MOE_SIGMOID) $(TEST_PRODUCTION_LIB) int8
+	$(TEST_GGUF_MOE_BIASED) $(TEST_PRODUCTION_LIB) int8
+	$(TEST_GGUF_MOE_DEEPSEEK) $(TEST_PRODUCTION_LIB) int8
 	$(METAL_TEST_ENV) $(TEST_EXPERT_STORE) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_KV_BLOCK_CACHE) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_KV_HISTORY_STREAM) $(LIB)
