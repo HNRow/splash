@@ -127,9 +127,11 @@ void ImageEncoder::preparePipelines(metal::MetalBackend &backend, const VisionWe
   const std::shared_ptr<ImageEncoder> encoder = make(backend, model, static_cast<uint32_t>(grid.patches()));
   const MetalBuffer pixels =
       backend.allocateBuffer(grid.pixelBytes(model.layout.patchSize), metal::BufferStorage::Shared, "image pixels");
+  // 按语言模型占位 token 数分配：DeepSeek-V4.1 含首尾及行尾边界符，多于合并后的 token。
+  const uint64_t embeddingBytes =
+      uint64_t{grid.tokensFor(model.layout.patchSize)} * model.layout.outputHiddenSize * kBf16Bytes;
   const MetalBuffer embeddings =
-      backend.allocateBuffer(uint64_t{grid.mergedTokens()} * model.layout.outputHiddenSize * kBf16Bytes,
-                             metal::BufferStorage::Private, "image embeddings");
+      backend.allocateBuffer(embeddingBytes, metal::BufferStorage::Private, "image embeddings");
   CommandGraph graph;
   graph.prepareAlternates();
   encoder->encode(graph, grid, pixels, embeddings);
