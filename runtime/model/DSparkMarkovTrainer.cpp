@@ -1,5 +1,6 @@
 #include "model/DSparkMarkovTrainer.hpp"
 
+#include "StderrLine.hpp"
 #include "metal/abi/QuantFormat.h"
 #include "ops/Weights.hpp"
 
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace splash::model {
@@ -18,6 +20,8 @@ namespace {
 constexpr int kEvalModeBase = 0;
 constexpr int kEvalModeActive = 1;
 constexpr int kEvalModeCandidate = 2;
+// 晋升/回退日志的最小间隔。
+constexpr std::chrono::seconds kLogInterval{60};
 
 // 功能：将 BF16 位模式无损展宽为 FP32。
 // 参数：bits 16 位 BF16 编码。
@@ -149,9 +153,10 @@ inline float dotBf16Rows(const uint16_t *a, const uint16_t *b, uint32_t rank) no
 
 bool DSparkMarkovTrainer::enabledFromEnv() noexcept {
   const char *env = std::getenv("SPLASH_DS41_ONLINE_MARKOV");
-  if (!env || !env[0]) return true;
+  // 默认关闭：M5 实测无稳定收益，且共享的学习状态让各请求互相影响接受率（多租户下的计时侧信道）。
+  if (!env) return false;
   const std::string_view value(env);
-  return value != "0" && value != "off" && value != "false" && value != "OFF" && value != "FALSE";
+  return value == "1" || value == "on" || value == "true" || value == "ON" || value == "TRUE";
 }
 
 bool DSparkMarkovTrainer::supportsFormat(uint32_t formatId, uint32_t rank) noexcept {
@@ -201,6 +206,22 @@ DSparkMarkovTrainer::~DSparkMarkovTrainer() {
     wakeCv_.notify_one();
     worker_.join();
   }
+  if (processedSamples_.load(std::memory_order_relaxed)) logState("final", 0, 0, 0);
+}
+
+// 功能：打印在线学习累计状态（事件、样本数、更新步数、晋升/回退次数、槽位、活跃行数及当前窗口三路接受数）。
+// 参数：event 事件名；sumBase/sumActive/sumCandidate 当前评估窗口内基线/在线槽/候选的累计接受数。
+// 返回值：无。
+void DSparkMarkovTrainer::logState(const char *event, int32_t sumBase, int32_t sumActive,
+                                   int32_t sumCandidate) const noexcept {
+  const DSparkMarkovTrainerStats s = stats();
+  logLine("DSpark online Markov ", event, ": samples ", s.processedSamples, ", steps ", s.gradientSteps,
+          ", promotions ", s.promotions, ", rollbacks ", s.rollbacks, ", staged slot ", s.stagedSlot, ", rows ",
+          poolW1_.size(), "/", poolW2_.size(),
+          sumBase || sumActive || sumCandidate
+              ? ", window accepted base/active/candidate " + std::to_string(sumBase) + "/" + std::to_string(sumActive) +
+                    "/" + std::to_string(sumCandidate)
+              : std::string());
 }
 
 bool DSparkMarkovTrainer::enqueueFromUnifiedMemory(uint32_t anchorToken, std::span<const uint32_t> targetTokens,
@@ -483,10 +504,12 @@ void DSparkMarkovTrainer::processSample(const DSparkMarkovSample &sample) {
       sumActive += evalRing_[idx].activeAccepted;
       sumCand += evalRing_[idx].candidateAccepted;
     }
+    const char *event = nullptr;
     if (curStaged >= 0 && sumActive + config_.rollbackDeficit <= sumBase) {
       stagedSlot_.store(-1, std::memory_order_release);
       rollbacks_.fetch_add(1, std::memory_order_relaxed);
       samplesSinceTransition_ = 0;
+      event = "rollback";
       if (sumCand + config_.rollbackDeficit <= sumBase) decayCandidateTowardBase();
     } else if (sumCand >= std::max(sumBase, sumActive) + config_.promoteAdvantage) {
       const int liveActive = activeSlot_.load(std::memory_order_acquire);
@@ -500,7 +523,13 @@ void DSparkMarkovTrainer::processSample(const DSparkMarkovSample &sample) {
         stagedSlot_.store(writeSlot, std::memory_order_release);
         promotions_.fetch_add(1, std::memory_order_relaxed);
         samplesSinceTransition_ = 0;
+        event = "promotion";
       }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (event && (!lastLog_ || now - *lastLog_ >= kLogInterval)) {
+      lastLog_ = now;
+      logState(event, sumBase, sumActive, sumCand);
     }
   }
 

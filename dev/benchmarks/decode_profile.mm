@@ -710,6 +710,9 @@ std::vector<AnswerCycle> answerCycles;
 // lane's in its place, until profileWidth prints it: two builds that lay the
 // same rows (--step-rows) and compute them alike print the same digest.
 uint64_t outputDigest = 0;
+// 计时周期内（--step-log on）逐周期打印各 lane 保留的 token 及答案是否结束，用于跨构建比对输出前缀与剔除重启后的重放文本。
+bool tokenLog = false;
+uint64_t tokenLogCycle = 0;
 
 CycleTiming decodeCycle(metal::MetalBackend &backend,
                         model::Runtime &executor,
@@ -747,7 +750,14 @@ CycleTiming decodeCycle(metal::MetalBackend &backend,
     lanes[index].finished = results[index].finished || lanes[index].answered == lanes[index].budget;
     lanes[index].position += results[index].outputTokens.size() -
                              results[index].outputTokensWithoutKv;
+    if (tokenLog) {
+      std::printf("token log: cycle %llu lane %zu%s:", static_cast<unsigned long long>(tokenLogCycle), index,
+                  lanes[index].finished ? " end" : "");
+      for (const uint32_t token : results[index].outputTokens) std::printf(" %u", token);
+      std::printf("\n");
+    }
   }
+  if (tokenLog) ++tokenLogCycle;
   const auto finished = std::chrono::steady_clock::now();
   return {executor.telemetry().lastDecodeGpuSeconds,
           std::chrono::duration<double>(finished - started).count(),
@@ -1156,8 +1166,11 @@ int main(int argc, char **argv) {
         static_cast<void>(model::RuntimeInstrumentation::takeStepChoices(executor));
         answerCycles.clear();
         outputDigest = 0xcbf29ce484222325ULL;
+        tokenLog = stepLog;
+        tokenLogCycle = 0;
         for (uint32_t cycle = 0; cycle < cycles; ++cycle)
           fused.push_back(cycleOf(active));
+        tokenLog = false;
         std::printf("%s output digest %016llx\n", title, static_cast<unsigned long long>(outputDigest));
         if (stepLog)
           for (const AnswerCycle &answer : answerCycles)

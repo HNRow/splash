@@ -180,11 +180,13 @@ void argumentTest() {
       "invalid DSparkMarkovTrainer", "非整块秩的 Q8_0 应拒绝");
 
   unsetenv("SPLASH_DS41_ONLINE_MARKOV");
-  require(DSparkMarkovTrainer::enabledFromEnv(), "未设环境变量时默认开启");
+  require(!DSparkMarkovTrainer::enabledFromEnv(), "未设环境变量时默认关闭");
   setenv("SPLASH_DS41_ONLINE_MARKOV", "0", 1);
   require(!DSparkMarkovTrainer::enabledFromEnv(), "设为 0 时关闭");
   setenv("SPLASH_DS41_ONLINE_MARKOV", "1", 1);
   require(DSparkMarkovTrainer::enabledFromEnv(), "设为 1 时开启");
+  setenv("SPLASH_DS41_ONLINE_MARKOV", "yes", 1);
+  require(!DSparkMarkovTrainer::enabledFromEnv(), "无法识别的值按关闭处理");
   unsetenv("SPLASH_DS41_ONLINE_MARKOV");
   std::cout << "PASS formats, arguments and switch\n";
 }

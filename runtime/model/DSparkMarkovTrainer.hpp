@@ -5,9 +5,11 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -67,9 +69,9 @@ public:
   static constexpr uint32_t kMaxRank = 512;
   static constexpr size_t kQueueCapacity = 256;
 
-  // 功能：检查环境变量 SPLASH_DS41_ONLINE_MARKOV 是否启用草稿马尔可夫头在线学习（默认开启）。
+  // 功能：检查环境变量 SPLASH_DS41_ONLINE_MARKOV 是否启用草稿马尔可夫头在线学习（默认关闭）。
   // 参数：无。
-  // 返回值：启用返回 true，显式设为 0/off/false 返回 false。
+  // 返回值：显式设为 1/on/true 返回 true，否则返回 false。
   [[nodiscard]] static bool enabledFromEnv() noexcept;
 
   // 功能：检查给定的存储格式与秩宽是否支持解码为 BF16 供在线自适应使用。
@@ -148,6 +150,7 @@ private:
                  uint32_t token);
   void syncDirtyToSlot(int writeSlot) noexcept;
   void decayCandidateTowardBase() noexcept;
+  void logState(const char *event, int32_t sumBase, int32_t sumActive, int32_t sumCandidate) const noexcept;
 
   uint32_t vocabulary_ = 0;
   uint32_t rank_ = 0;
@@ -188,6 +191,8 @@ private:
   uint32_t evalCursor_ = 0;
   uint32_t evalCount_ = 0;
   uint32_t samplesSinceTransition_ = 0;
+  // 晋升/回退日志节流：首次事件立即打印，之后至少间隔 kLogInterval。
+  std::optional<std::chrono::steady_clock::time_point> lastLog_;
 
   std::atomic<uint64_t> processedSamples_{0};
   std::atomic<uint64_t> gradientSteps_{0};
