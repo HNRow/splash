@@ -17,6 +17,7 @@ These documents run from using Splash to working on it:
 - [Package](package.md): the release archive and bottle, the desktop app, its
   updates and releases, and private test releases.
 - [Performance](performance.md): measurements and how they were made.
+- [部署到 M5 Ultra](deploy-m5-ultra.md)：本分支在 M5 Ultra 上部署 DeepSeek-V4.1-Flash 原生权重的完整步骤。
 
 Building from source needs Apple Silicon with macOS 26.4+, Xcode 26 or newer,
 Python 3.12–3.14, and a Metal 4 compiler with `uint4b_format` tensor support.
