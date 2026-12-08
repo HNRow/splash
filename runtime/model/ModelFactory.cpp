@@ -159,8 +159,12 @@ QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std
       const OpenGguf file(std::vector<std::filesystem::path>{*path});
       dspark = readDSparkLayout(file.file(), *layout);
     }
-    const DSparkWeights dsparkWeights = loadDSparkWeights(backend, images, *path, dspark);
-    geometry.draftScratchBytes = DSparkDraft::scratchBytes(dsparkWeights, deepseek->logitsProjection, *operators);
+    const std::filesystem::path targetDir = root / "target";
+    const DSparkWeights dsparkWeights = loadDSparkWeights(
+        backend, images, *path, dspark, &targetDir, descriptor.targetSource == TargetSource::Gguf);
+    const ops::Projection &draftHead = dsparkWeights.lmHead ? *dsparkWeights.lmHead : deepseek->logitsProjection;
+    if (dsparkWeights.lmHead) geometry.includeDecode(*dsparkWeights.lmHead);
+    geometry.draftScratchBytes = DSparkDraft::scratchBytes(dsparkWeights, draftHead, *operators);
   }
   return geometry;
 }
@@ -198,7 +202,9 @@ LoadedModel loadModel(metal::MetalBackend &backend,
     if (dsparkDraftLayout(layout) != result.descriptor.draft)
       throw std::invalid_argument("the DSpark GGUF in draft/ is not the draft the model was described with");
     const uint64_t before = backend.memoryStats().allocatedBytes;
-    result.dspark.emplace(loadDSparkWeights(backend, images, *path, layout));
+    const std::filesystem::path targetDir = root / "target";
+    result.dspark.emplace(loadDSparkWeights(
+        backend, images, *path, layout, &targetDir, result.descriptor.targetSource == TargetSource::Gguf));
     result.draft.layout = result.descriptor.draft;
     result.draft.files = result.dspark->files;
     result.draft.actualAllocatedBytes = metal::allocationDelta(before, backend.memoryStats().allocatedBytes);

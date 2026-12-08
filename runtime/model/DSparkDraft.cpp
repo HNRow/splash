@@ -1,7 +1,9 @@
 #include "model/DSparkDraft.hpp"
 
+#include "StderrLine.hpp"
 #include "metal/abi/DSpark.h"
 #include "metal/abi/LatentAttention.h"
+#include "model/DSparkMarkovTrainer.hpp"
 #include "ops/DSparkMarkov.hpp"
 #include "ops/DraftAttention.hpp"
 #include "ops/Embedding.hpp"
@@ -101,6 +103,13 @@ struct DSparkDraft::Scratch {
   ops::MoeScratch moe;
   // The Markov head's state, and each lane's proposals and confidences.
   metal::MetalBuffer markov, bias, previous, proposals, confidence;
+  // 在线马尔可夫学习专用独立一元 logits、GPU 提取候选及 W1/W2 BF16 双缓冲乒乓权重。
+  bool onlineMarkov = false;
+  metal::MetalBuffer logits, topCandidates;
+  std::array<metal::MetalBuffer, 2> adaptedW1Buf{};
+  std::array<metal::MetalBuffer, 2> adaptedW2Buf{};
+  std::array<ops::EmbeddingWeights, 2> adaptedW1{};
+  std::array<ops::QuantizedSegment, 2> adaptedW2Seg{};
   // A decode command's commit and a prefill command's context run apart,
   // each on buffers of its own; a decode step's rows' positions and its
   // commit's.
@@ -171,6 +180,24 @@ void layoutScratch(const DSparkWeights &weights, const ops::Projection &head, co
   s.previous = allocate(uint64_t{kLanes} * 4, "dspark/previous");
   s.proposals = allocate(uint64_t{kLanes} * SPLASH_DRAFT_PROPOSAL_TOKENS * 4, "dspark/proposals");
   s.confidence = allocate(uint64_t{kLanes} * SPLASH_DRAFT_PROPOSAL_TOKENS * 4, "dspark/confidence");
+  s.onlineMarkov = DSparkMarkovTrainer::enabledFromEnv() &&
+                   DSparkMarkovTrainer::supportsFormat(weights.markovEmbedding.rows().formatId,
+                                                       weights.layout.markovRank) &&
+                   weights.markovHead.blocks().segments.size() == 1 &&
+                   weights.markovHead.blocks().segments.front().isFloat() &&
+                   DSparkMarkovTrainer::supportsFormat(weights.markovHead.blocks().segments.front().formatId,
+                                                       weights.layout.markovRank);
+  if (s.onlineMarkov) {
+    const uint64_t vocab = layout.vocabularySize, mRank = weights.layout.markovRank;
+    s.logits = allocate(r * vocab * sizeof(float), "dspark/logits");
+    s.topCandidates = allocate(
+        uint64_t{kLanes} * SPLASH_DRAFT_PROPOSAL_TOKENS * DSPARK_TOP_CANDIDATES * sizeof(DSparkCandidate),
+        "dspark/top-candidates");
+    for (int slot = 0; slot < 2; ++slot) {
+      s.adaptedW1Buf[slot] = allocate(vocab * mRank * sizeof(uint16_t), "dspark/markov-w1-adapt");
+      s.adaptedW2Buf[slot] = allocate(vocab * mRank * sizeof(uint16_t), "dspark/markov-w2-adapt");
+    }
+  }
   s.commitRaw = allocate(uint64_t{kCommitRows} * kLatent * 2, "dspark/commit-kv");
   s.commitLatents = allocate(uint64_t{kCommitRows} * kLatent * 2, "dspark/commit-latents");
   s.positions = allocate(r * 4, "dspark/positions");
@@ -232,6 +259,27 @@ DSparkDraft::DSparkDraft(const DSparkWeights &weights, const ops::Projection &he
   // Each lane routes its block's rows.
   auto *blocks = contents<SplashLaneRows>(s.blocks);
   for (uint32_t lane = 0; lane < kLanes; ++lane) blocks[lane] = {lane * kLaneRows, dspark.blockSize};
+  if (s.onlineMarkov) {
+    for (int slot = 0; slot < 2; ++slot) {
+      s.adaptedW1[slot] = ops::EmbeddingWeights(layout.vocabularySize, dspark.markovRank,
+                                                ops::StoredRows(s.adaptedW1Buf[slot], GGUF_FMT_BF16));
+      s.adaptedW2Seg[slot] = ops::QuantizedSegment::rows(GGUF_FMT_BF16, layout.vocabularySize, dspark.markovRank,
+                                                         s.adaptedW2Buf[slot]);
+    }
+    const ops::QuantizedSegment &baseHeadSeg = weights.markovHead.blocks().segments.front();
+    trainer_ = std::make_unique<DSparkMarkovTrainer>(
+        contents<const uint8_t>(weights.markovEmbedding.rows().rows), weights.markovEmbedding.rows().formatId,
+        contents<const uint8_t>(baseHeadSeg.plane0), baseHeadSeg.formatId,
+        std::array<uint16_t *, 2>{contents<uint16_t>(s.adaptedW1Buf[0]), contents<uint16_t>(s.adaptedW1Buf[1])},
+        std::array<uint16_t *, 2>{contents<uint16_t>(s.adaptedW2Buf[0]), contents<uint16_t>(s.adaptedW2Buf[1])},
+        layout.vocabularySize, dspark.markovRank, dspark.blockSize);
+  }
+  // 启动时报告在线马尔可夫学习是否生效及原因（格式/分段不支持时静默关闭不可见）。
+  const ops::QuantizedSegment &headSeg = weights.markovHead.blocks().segments.front();
+  logLine("DSpark online Markov ", s.onlineMarkov ? "on" : "off", ": rank ", dspark.markovRank, ", W1 format ",
+          weights.markovEmbedding.rows().formatId, ", W2 format ", headSeg.formatId, " in ",
+          weights.markovHead.blocks().segments.size(), " segment(s), env ",
+          DSparkMarkovTrainer::enabledFromEnv() ? "on" : "off");
 }
 
 DSparkDraft::~DSparkDraft() = default;
@@ -347,12 +395,21 @@ void DSparkDraft::addContextCommit(metal::CommandGraph &graph, const DSparkCommi
                              {1, kLatent, layout.rotaryPairs, false, ops::LatentRounding::Fp8, true,
                               layout.deepseek.normEpsilon},
                              rows);
-    for (uint32_t lane = 0; lane < lanes; ++lane) {
-      const metal::MetalBuffer laneRing = ring(buffers.rings[index][lane]);
-      ops::LatentAttention::addRingUpdate(
-          graph, laneRing,
-          backend_.view(s.commitLatents, uint64_t{lane} * stride * kLatent * 2, uint64_t{stride} * kLatent * 2),
-          laneRing, buffers.retainedRows, startPositions[lane], stride, ringSlots(), lane);
+    if (ops::LatentRotation::fusedEnabled()) {
+      std::array<metal::MetalBuffer, kLanes> laneRings;
+      for (uint32_t lane = 0; lane < lanes; ++lane) laneRings[lane] = ring(buffers.rings[index][lane]);
+      ops::LatentAttention::addRingUpdateBatched(
+          graph, std::span(laneRings).first(lanes), {},
+          backend_.view(s.commitLatents, 0, uint64_t{rows} * kLatent * 2), buffers.retainedRows, startPositions, stride,
+          rows, ringSlots(), 1u, 0u);
+    } else {
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const metal::MetalBuffer laneRing = ring(buffers.rings[index][lane]);
+        ops::LatentAttention::addRingUpdate(
+            graph, laneRing,
+            backend_.view(s.commitLatents, uint64_t{lane} * stride * kLatent * 2, uint64_t{stride} * kLatent * 2),
+            laneRing, buffers.retainedRows, startPositions[lane], stride, ringSlots(), lane);
+      }
     }
   }
 }
@@ -404,20 +461,39 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
     ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.attentionMix.fn, layer.attentionMix.scale,
                                          layer.attentionMix.base, s.mixChunks, s.attentionMixes, mhc_, rows);
-    ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, previous, layer.attentionNorm.buffer, s.x, mhc_, rows);
+    if (index == 0)
+      ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, previous, layer.attentionNorm.buffer, s.x, mhc_, rows);
     project(graph, s.x, layer.queryA, s.qa, rows);
     ops::LatentRotation::add(graph, s.qa, false, layer.queryNorm.buffer, s.frequencies, s.positions, s.qr,
                              {1, d.queryRank, 0, false, ops::LatentRounding::None, true, d.normEpsilon}, rows);
-    project(graph, s.qr, layer.queryB, s.q, rows);
-    ops::LatentRotation::add(graph, s.q, false, layer.queryNorm.buffer, s.frequencies, s.positions, s.qRotated,
-                             {heads, kLatent, pairs, false, ops::LatentRounding::None, false, 0.0F}, rows);
-    project(graph, s.x, layer.kv, s.raw, rows);
-    ops::LatentRotation::add(graph, s.raw, false, layer.kvNorm.buffer, s.frequencies, s.positions, s.block,
-                             {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d.normEpsilon}, rows);
+    const bool fuseRot = ops::LatentRotation::fusedEnabled();
+    if (fuseRot) {
+      project(graph, s.qr, layer.queryB, s.qRotated, rows);
+      project(graph, s.x, layer.kv, s.raw, rows);
+      ops::LatentRotation::addFusedQkv(
+          graph,
+          {.kvRaw = backend_.view(s.raw, 0, uint64_t{rows} * kLatent * 2),
+           .kvNorm = layer.kvNorm.buffer,
+           .kvOut = backend_.view(s.block, 0, uint64_t{rows} * kLatent * 2),
+           .qInOut = backend_.view(s.qRotated, 0, uint64_t{rows} * width * 2),
+           .qkvFrequencies = s.frequencies,
+           .positions = backend_.view(s.positions, 0, uint64_t{rows} * 4)},
+          rows, heads, kLatent, 0u, 0u, pairs, d.normEpsilon);
+    } else {
+      project(graph, s.qr, layer.queryB, s.q, rows);
+      ops::LatentRotation::add(graph, s.q, false, layer.queryNorm.buffer, s.frequencies, s.positions, s.qRotated,
+                               {heads, kLatent, pairs, false, ops::LatentRounding::None, false, 0.0F}, rows);
+      project(graph, s.x, layer.kv, s.raw, rows);
+      ops::LatentRotation::add(graph, s.raw, false, layer.kvNorm.buffer, s.frequencies, s.positions, s.block,
+                               {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d.normEpsilon}, rows);
+    }
     const bool useBatchedDraftAttn = lanes > 1 && lanes <= kLanes &&
                                      operators_.calibration().floatTile.neuralAccelerator &&
                                      heads == LATENT_ATTENTION_NAX_HEADS && ops::LatentAttention::naxEnabled() &&
                                      dsparkLatentNaxEnabled() && dsparkBatchDecodeAttnEnabled();
+    const bool zeroCopyOutA = dsparkZeroCopyOutAEnabled() && d.outputGroups > 1 && heads % d.outputGroups == 0;
+    const bool canFuseOutRot = fuseRot && zeroCopyOutA && (useBatchedDraftAttn || lanes == 1);
+    bool outRotated = false;
     if (useBatchedDraftAttn) {
       std::array<metal::MetalBuffer, kLanes> laneRings;
       std::array<metal::MetalBuffer, kLanes> lanePools;
@@ -425,7 +501,15 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
         laneRings[lane] = ring(buffers.rings[index][lane]);
         lanePools[lane] = s.block;
       }
-      ops::LatentAttention::addBatched(
+      const ops::LatentAttention::OutputRotation outRot{
+          .frequencies = s.frequencies,
+          .positions = backend_.view(s.positions, 0, uint64_t{rows} * 4),
+          .rotatedOut = s.rotatedBack,
+          .ropePairs = pairs,
+          .outputGroups = d.outputGroups,
+          .outputRowStride = s.rows,
+      };
+      outRotated = ops::LatentAttention::addBatched(
           graph, backend_.view(s.qRotated, 0, uint64_t{rows} * width * 2),
           {.step = backend_.view(s.block, 0, uint64_t{rows} * kLatent * 2),
            .rings = std::span(laneRings).first(lanes),
@@ -437,30 +521,41 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
           backend_.view(s.keyIndices, 0, uint64_t{rows} * s.keyStride * 4),
           backend_.view(s.keyCounts, 0, uint64_t{rows} * 4), layer.sinks,
           backend_.view(s.scores, 0, uint64_t{rows} * heads * s.keyStride * 4),
-          backend_.view(s.out, 0, uint64_t{rows} * heads * kLatent * 4), heads, s.keyStride, scale);
+          backend_.view(s.out, 0, uint64_t{rows} * heads * kLatent * 4), heads, s.keyStride, scale, s.parts,
+          canFuseOutRot ? &outRot : nullptr);
     } else {
       for (uint32_t lane = 0; lane < lanes; ++lane) {
         const uint32_t first = lane * kLaneRows;
         const auto laneRows = [&](const metal::MetalBuffer &buffer, uint64_t rowBytes) {
           return backend_.view(buffer, first * rowBytes, block * rowBytes);
         };
+        const ops::LatentAttention::OutputRotation outRot{
+            .frequencies = s.frequencies,
+            .positions = laneRows(s.positions, 4),
+            .rotatedOut = s.rotatedBack,
+            .ropePairs = pairs,
+            .outputGroups = d.outputGroups,
+            .outputRowStride = s.rows,
+        };
         // Its keys are the window's alone: the block's latents stand as the
         // pool of compressed ones, which no key names.
         const metal::MetalBuffer latents = laneRows(s.block, kLatent * 2);
-        ops::LatentAttention::add(graph, laneRows(s.qRotated, uint64_t{width} * 2),
-                                  {latents, ring(buffers.rings[index][lane]), slots}, {latents, {}, {}},
-                                  laneRows(s.keyIndices, uint64_t{s.keyStride} * 4), laneRows(s.keyCounts, 4),
-                                  layer.sinks, laneRows(s.scores, uint64_t{heads} * s.keyStride * 4), s.parts,
-                                  laneRows(s.out, uint64_t{heads} * kLatent * 4), heads, s.keyStride, scale, block,
-                                  operators_.calibration().floatTile.neuralAccelerator && dsparkLatentNaxEnabled());
+        outRotated = ops::LatentAttention::add(
+            graph, laneRows(s.qRotated, uint64_t{width} * 2),
+            {latents, ring(buffers.rings[index][lane]), slots}, {latents, {}, {}},
+            laneRows(s.keyIndices, uint64_t{s.keyStride} * 4), laneRows(s.keyCounts, 4), layer.sinks,
+            laneRows(s.scores, uint64_t{heads} * s.keyStride * 4), s.parts,
+            laneRows(s.out, uint64_t{heads} * kLatent * 4), heads, s.keyStride, scale, block,
+            operators_.calibration().floatTile.neuralAccelerator && dsparkLatentNaxEnabled(),
+            canFuseOutRot ? &outRot : nullptr);
       }
     }
-    const bool zeroCopyOutA = dsparkZeroCopyOutAEnabled() && d.outputGroups > 1 && heads % d.outputGroups == 0;
     if (zeroCopyOutA) {
-      ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, s.frequencies, s.positions, s.rotatedBack,
-                               {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F, d.outputGroups,
-                                s.rows},
-                               rows);
+      if (!outRotated)
+        ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, s.frequencies, s.positions, s.rotatedBack,
+                                 {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F, d.outputGroups,
+                                  s.rows},
+                                 rows);
       if (!operators_.decodeLinear().addGroupedProjection(graph, s.rotatedBack, layer.outputA, s.joined, rows, s.rows,
                                                           s.decodeLinear)) {
         const uint64_t groupInBytes = uint64_t{s.rows} * groupWidth * sizeof(uint16_t);
@@ -482,20 +577,18 @@ void DSparkDraft::addDecode(metal::CommandGraph &graph, const DSparkDecodeBuffer
       }
     }
     project(graph, s.joined, layer.outputB, s.branch, rows);
-    ops::ManifoldHyperConnection::addPost(graph, s.streams, s.branch, s.attentionMixes, mhc_, rows);
+    ops::ManifoldHyperConnection::addPostPreNorm(graph, s.streams, s.branch, s.attentionMixes, layer.ffnNorm.buffer,
+                                                 s.x, mhc_, rows);
     ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
                                          s.mixChunks, s.ffnMixes, mhc_, rows);
-    ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer, s.x, mhc_,
-                                             rows);
     ops::MoE::addRouting(graph, ffn, layer.ffn, plan);
     ops::MoE::addRouted(graph, ffn, layer.ffn, plan);
-    ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
+    const metal::MetalBuffer &nextNorm =
+        index + 1 < layout.layers ? weights_.layers[index + 1].attentionNorm.buffer : weights_.outputNorm.buffer;
+    ops::ManifoldHyperConnection::addPostPreNorm(graph, s.streams, s.ffnOut, s.ffnMixes, nextNorm, s.x, mhc_, rows);
     previous = s.ffnMixes;
   }
-  // The head: the last mix's pre-sum through the output norm, the target's
-  // logits of it.
-  ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.ffnMixes, weights_.outputNorm.buffer, s.x, mhc_, rows);
-  project(graph, s.x, head_, buffers.logits, rows);
+  project(graph, s.x, head_, s.onlineMarkov ? s.logits : buffers.logits, rows);
 }
 
 void DSparkDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &tree,
@@ -516,28 +609,48 @@ void DSparkDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
     trees.slope[lane] = tree.calibration.slope;
     std::copy(tree.calibration.intercepts.begin(), tree.calibration.intercepts.end(), trees.intercept[lane]);
   }
+  const int activeSlot = (s.onlineMarkov && trainer_) ? trainer_->acquireActiveSlot() : -1;
+  const ops::EmbeddingWeights &activeW1 =
+      (activeSlot >= 0 && activeSlot < 2) ? s.adaptedW1[activeSlot] : weights_.markovEmbedding;
+  const ops::QuantizedSegment &activeW2 =
+      (activeSlot >= 0 && activeSlot < 2) ? s.adaptedW2Seg[activeSlot] : weights_.markovHead.blocks().segments.front();
+  const metal::MetalBuffer &stepLogits = s.onlineMarkov ? s.logits : tree.logits;
   DSparkStepParams params{.lanes = count,
                           .vocabulary = layout.vocabularySize,
                           .hidden = layout.hiddenSize,
                           .rank = dspark.markovRank,
                           .block = dspark.blockSize,
                           .position = 0,
-                          .lane_rows = kLaneRows};
+                          .lane_rows = kLaneRows,
+                          .record_candidates = s.onlineMarkov ? 1u : 0u};
   const metal::MetalBuffer markov = backend_.view(s.markov, 0, uint64_t{count} * dspark.markovRank * 2);
   for (uint32_t position = 0; position < dspark.blockSize; ++position) {
     params.position = position;
-    ops::Embedding::add(graph, s.previous, weights_.markovEmbedding, markov, count);
-    ops::addGgufFloat(graph, markov, weights_.markovHead.blocks().segments.front(), s.bias, count,
-                      layout.vocabularySize, 0, ops::FloatOutput::Float32, ops::FloatTile::Simdgroup);
+    ops::Embedding::add(graph, s.previous, activeW1, markov, count);
+    if (s.onlineMarkov && activeW1.rows().formatId != GGUF_FMT_BF16) graph.alternate("gguf_embed_bf16");
+    ops::addGgufFloat(graph, markov, activeW2, s.bias, count, layout.vocabularySize, 0, ops::FloatOutput::Float32,
+                      ops::FloatTile::Simdgroup);
+    if (s.onlineMarkov && activeW2.formatId != GGUF_FMT_BF16) graph.alternate("gguf_float_bf16_f32");
     ops::DSparkMarkov::addStep(graph,
-                               {tree.logits, s.bias, s.streams, s.ffnMixes, markov, weights_.confidence, s.proposals,
-                                s.confidence, s.previous},
+                               {stepLogits, s.bias, s.streams, s.ffnMixes, markov, weights_.confidence, s.proposals,
+                                s.confidence, s.previous, s.topCandidates},
                                params);
   }
   ops::DSparkMarkov::addTrees(graph,
                               {s.proposals, s.confidence, tree.chainTokens, tree.chainRates, tree.treeTokens, tree.trees,
                                tree.treeScores, tree.treeSizes, tree.treeDraws, tree.treeCaps},
                               trees);
+}
+
+void DSparkDraft::observeDecodeLane(uint32_t lane, uint32_t anchorToken,
+                                    std::span<const uint32_t> targetTokens) const noexcept {
+  const Scratch &s = *scratch_;
+  if (!s.onlineMarkov || !trainer_ || lane >= kLanes || targetTokens.empty()) return;
+  const uint64_t vocab = weights_.layout.layers.vocabularySize;
+  const float *laneLogits = contents<const float>(s.logits) + uint64_t{lane} * kLaneRows * vocab;
+  const auto *laneCandidates =
+      contents<const DSparkCandidate>(s.topCandidates) + uint64_t{lane} * SPLASH_DRAFT_PROPOSAL_TOKENS * DSPARK_TOP_CANDIDATES;
+  static_cast<void>(trainer_->enqueueFromUnifiedMemory(anchorToken, targetTokens, laneLogits, vocab, laneCandidates));
 }
 
 } // namespace splash::model

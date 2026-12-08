@@ -31,7 +31,8 @@ kernel void dspark_markov_step(device const float *logits [[buffer(0)]],
                                device uint *tokens [[buffer(6)]],
                                device float *confidence [[buffer(7)]],
                                device uint *previous [[buffer(8)]],
-                               constant DSparkStepParams &p [[buffer(9)]],
+                               device DSparkCandidate *candidates [[buffer(9)]],
+                               constant DSparkStepParams &p [[buffer(10)]],
                                uint batch [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]],
@@ -44,17 +45,24 @@ kernel void dspark_markov_step(device const float *logits [[buffer(0)]],
   device const float *row_logits = logits + row * p.vocabulary;
   device const float *lane_bias = bias + ulong(batch) * p.vocabulary;
   // A thread's tokens ascend, so its first largest is its lowest.
-  float best = -INFINITY;
-  uint best_id = 0xffffffffu;
+  float best = -INFINITY, raw_best = -INFINITY;
+  uint best_id = 0xffffffffu, raw_id = 0xffffffffu;
   for (uint token = tid; token < p.vocabulary; token += kThreads) {
-    const float value = row_logits[token] + lane_bias[token];
+    const float raw = row_logits[token];
+    const float value = raw + lane_bias[token];
     if (value > best) {
       best = value;
       best_id = token;
     }
+    if (raw > raw_best) {
+      raw_best = raw;
+      raw_id = token;
+    }
   }
   const float simd_best = simd_max(best);
   const uint simd_id = simd_min(best == simd_best ? best_id : 0xffffffffu);
+  const float simd_raw_best = simd_max(raw_best);
+  const uint simd_raw_id = simd_min(raw_best == simd_raw_best ? raw_id : 0xffffffffu);
   device const float *x = streams + row * MHC_STREAMS * p.hidden;
   device const float *pre = mixes + row * MHC_MIXES;
   float sum = 0.0f;
@@ -70,6 +78,14 @@ kernel void dspark_markov_step(device const float *logits [[buffer(0)]],
     best_values[sg] = simd_best;
     best_ids[sg] = simd_id;
     sums[sg] = sum;
+    if (p.record_candidates) {
+      device DSparkCandidate *out_cand =
+          candidates + (ulong(batch) * kProposals + p.position) * DSPARK_TOP_CANDIDATES;
+      const uint b_tok = simd_id < p.vocabulary ? simd_id : 0u;
+      const uint r_tok = simd_raw_id < p.vocabulary ? simd_raw_id : 0u;
+      out_cand[sg] = {b_tok, simd_id < p.vocabulary ? row_logits[b_tok] : -INFINITY};
+      out_cand[kSimdgroups + sg] = {r_tok, simd_raw_id < p.vocabulary ? simd_raw_best : -INFINITY};
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid != 0) return;

@@ -90,10 +90,11 @@ struct RuntimeGeometry final {
                                             ops::GdnStateFormat stateFormat, StreamedParts parts,
                                             uint32_t lanes = ExecutionLimits::defaultLanes) {
     const DFlashDraftLayout &draft = model.draft.layout;
-    return from(model.descriptor, draft,
-                std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
-                           model.target),
-                kvFormat, stateFormat, parts, lanes);
+    QwenTargetGeometry target =
+        std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
+                   model.target);
+    if (model.dspark && model.dspark->lmHead) target.includeDecode(*model.dspark->lmHead);
+    return from(model.descriptor, draft, std::move(target), kvFormat, stateFormat, parts, lanes);
   }
   // The same with a cached state's form as `states`, a runtime's state
   // storage's, holds it (GdnStateLayout::cachedCodes).

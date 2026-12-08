@@ -2207,6 +2207,81 @@ void checkInkling2Checkpoints(MetalBackend &backend, const std::filesystem::path
         "its other calls as BF16 rows");
 }
 
+// 功能：验证 DSpark 草稿词表头使用的 BF16 -> 有损 MXFP4 / MXFP8 行量化与 GPU 平面重排（含全零块、极小值、饱和边界与半块交错 nibble）。
+// 参数：backend Metal 后端；directory 临时测试目录。
+// 返回值：无（通过 check 记录断言结果）。
+void checkLossyMxfpFloat16(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr uint32_t kRows = 64, kCols = 64;
+  std::mt19937 rng(0xD541);
+  std::normal_distribution<float> dist(0.0f, 1.25f);
+  std::vector<float> original(kRows * kCols, 0.0f);
+  // 第 0 行全零；第 1 行极小次正规值；第 2 行跨多个数量级（测试 ±448 / ±6 边界不溢出为 NaN）；其余行为高斯随机 BF16。
+  for (uint32_t c = 0; c < kCols; ++c) {
+    original[1 * kCols + c] = std::ldexp(float((c % 7) + 1), -126);
+    original[2 * kCols + c] = (c & 1 ? -1.0f : 1.0f) * (c < 32 ? 475.0f - float(c) * 3.0f : 7.25f - float(c - 32) * 0.2f);
+  }
+  for (uint32_t r = 3; r < kRows; ++r)
+    for (uint32_t c = 0; c < kCols; ++c) original[r * kCols + c] = dist(rng);
+
+  std::vector<uint8_t> rawFloats(original.size() * 4);
+  for (size_t i = 0; i < original.size(); ++i) {
+    const float bf = float(__bf16(original[i]));
+    original[i] = bf;
+    std::memcpy(rawFloats.data() + 4 * i, &bf, 4);
+  }
+  const std::vector<uint8_t> bf16Bytes = bfloat16Halves(rawFloats);
+  const auto srcPath = directory / "lossy-mxfp-bf16.bin";
+  std::vector<uint8_t> fileBytes(kSourceOffset, 0);
+  fileBytes.insert(fileBytes.end(), bf16Bytes.begin(), bf16Bytes.end());
+  splash::test::writeFile(srcPath, fileBytes);
+  model::WeightSource source(srcPath);
+  source.setDataOffset(kSourceOffset);
+
+  for (const Fmt fmt : {MXFP8, MXFP4}) {
+    const QuantFormat &qf = kQuantFormats[fmt];
+    model::gguf::TensorRows stored{"dspark.lm_head", qf.ggml_type, 0, kRows,
+                                   model::ggufRowBytes(qf, kCols), {}, &source};
+    stored.float16Type = model::ggml::kBF16;
+    stored.float16RowBytes = kCols * 2;
+    stored.lossyFloat16 = true;
+
+    model::gguf::ImageBuilder builder("dspark-lm-head.bin", 4u, 2u, false);
+    model::gguf::Repack rep = builder.planes(fmt, kRows, kCols, "dspark.lm_head");
+    rep.sources.push_back(stored);
+    builder.repack(rep);
+    const model::gguf::Image plan = builder.finish();
+
+    std::vector<uint8_t> native(kRows * stored.rowBytes);
+    model::readRepackRows(plan.repacks[0], 0, kRows, native.data());
+    std::vector<float> decoded;
+    const Packed expected = repack(fmt, native, kRows, kCols, &decoded);
+
+    const splash::metal::MetalBuffer image =
+        backend.allocateBuffer(plan.bytes, splash::metal::BufferStorage::Shared, "lossy-mxfp");
+    model::writeGgufImage(backend, image, plan);
+    const auto *imgBytes = static_cast<const uint8_t *>(image.contents());
+    const bool planesMatch =
+        std::memcmp(imgBytes + plan.repacks[0].plane0, expected.w0.data(), expected.w0.size()) == 0 &&
+        std::memcmp(imgBytes + plan.repacks[0].meta, expected.meta.data(), expected.meta.size()) == 0;
+
+    bool allFinite = true, zeroOk = true;
+    for (uint32_t c = 0; c < kCols; ++c) zeroOk &= decoded[c] == 0.0f;
+    double errSq = 0.0, refSq = 0.0;
+    for (size_t i = 0; i < decoded.size(); ++i) {
+      allFinite &= std::isfinite(decoded[i]);
+      if (i >= 3 * kCols) {
+        const double diff = double(decoded[i]) - double(original[i]);
+        errSq += diff * diff;
+        refSq += double(original[i]) * double(original[i]);
+      }
+    }
+    const double relRmse = std::sqrt(errSq / std::max(refSq, 1e-12));
+    const double bound = fmt == MXFP8 ? 0.06 : 0.22;
+    check(planesMatch && allFinite && zeroOk && relRmse < bound,
+          std::string("lossy BF16 -> ") + fmtName(fmt) + " repack matches reference planes and stays within RMSE bound");
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2222,6 +2297,7 @@ int main(int argc, char **argv) {
     checkMxfp8Blocks();
     // First of the GPU's, so that the peak allocation it checks against is its own.
     checkExecutor(backend, directory.path());
+    guarded("lossy BF16 -> MXFP4/MXFP8 repack", [&] { checkLossyMxfpFloat16(backend, directory.path()); });
     guarded("a load that fails mid-image", [&] { checkFailedLoad(backend, directory.path()); });
     guarded("preparation of the dense target", [&] { checkDense(backend, directory.path(), hashes); });
     guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });

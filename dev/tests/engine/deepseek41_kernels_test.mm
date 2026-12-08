@@ -358,6 +358,40 @@ void manifoldHyperFusionTest(MetalBackend &backend, uint32_t rows) {
         at + "fused next-sublayer input bit-identical to pre norm");
 }
 
+// 功能：校验单次派发融合核 mhc_mix_fused 与两步核 mhc_mix_partial+mhc_mix_finish 在不同行数及同一 chunks 缓冲跨行复用下逐比特一致。
+// 参数：backend Metal 后端。
+// 返回值：无。
+void manifoldHyperMixFusedTest(MetalBackend &backend) {
+  constexpr uint32_t kMaxRows = 128;
+  std::mt19937 rng(2026);
+  const std::vector<float> streams = randoms(rng, size_t(kMaxRows) * kWidth, 1.0f);
+  const std::vector<float> fn = randoms(rng, size_t(kMixes) * kWidth, 1.0f / std::sqrt(float(kWidth)));
+  const std::vector<float> scale{0.8f, 1.3f, 0.6f};
+  const std::vector<float> base = randoms(rng, kMixes, 0.5f);
+  MetalBuffer streamBuf = upload(backend, streams), fnBuf = upload(backend, fn), scaleBuf = upload(backend, scale),
+              baseBuf = upload(backend, base);
+  MetalBuffer sharedChunks = scratch(backend, ops::ManifoldHyperConnection::mixScratchBytes(kShape, kMaxRows));
+  std::memset(sharedChunks.contents(), 0, sharedChunks.sizeBytes());
+  for (uint32_t rows : {128u, 6u, 1u, 13u, 48u, 4u, 3u, 8u, 16u}) {
+    MetalBuffer splitMixes = scratch(backend, uint64_t{rows} * kMixes * sizeof(float)),
+                fusedMixes = scratch(backend, uint64_t{rows} * kMixes * sizeof(float)),
+                splitChunks = scratch(backend, ops::ManifoldHyperConnection::mixScratchBytes(kShape, rows));
+    setenv("SPLASH_MHC_FUSED_MIX", "0", 1);
+    CommandGraph gSplit;
+    ops::ManifoldHyperConnection::addMix(gSplit, backend.view(streamBuf, 0, uint64_t{rows} * kWidth * 4), fnBuf,
+                                         scaleBuf, baseBuf, splitChunks, splitMixes, kShape, rows);
+    run(backend, gSplit);
+    setenv("SPLASH_MHC_FUSED_MIX", "1", 1);
+    CommandGraph gFused;
+    ops::ManifoldHyperConnection::addMix(gFused, backend.view(streamBuf, 0, uint64_t{rows} * kWidth * 4), fnBuf,
+                                         scaleBuf, baseBuf, sharedChunks, fusedMixes, kShape, rows);
+    run(backend, gFused);
+    unsetenv("SPLASH_MHC_FUSED_MIX");
+    check(download<float>(splitMixes, size_t(rows) * kMixes) == download<float>(fusedMixes, size_t(rows) * kMixes),
+          "mhc_mix_fused bit-identical reusing max-rows scratch, rows=" + std::to_string(rows));
+  }
+}
+
 // DeepSeek-V4.1-Flash's router: 384 experts, the top 6 by sqrt(softplus)
 // plus the selection bias, weights scaled by 1.5, and one ungated shared
 // expert slice; a narrower input than the model's 5120 keeps the router's
@@ -861,15 +895,20 @@ void markovStepTest(MetalBackend &backend, uint32_t position) {
   MetalBuffer tokens = upload(backend, std::vector<uint32_t>(lanes * proposals, sentinel));
   MetalBuffer confidence = upload(backend, std::vector<float>(lanes * proposals, -1.0f));
   MetalBuffer previous = upload(backend, std::vector<uint32_t>(lanes, sentinel));
-  const DSparkStepParams params{lanes, vocabulary, kHidden, rank, block, position, laneRows};
+  MetalBuffer candidates =
+      scratch(backend, uint64_t{lanes} * proposals * DSPARK_TOP_CANDIDATES * sizeof(DSparkCandidate));
+  const DSparkStepParams params{lanes, vocabulary, kHidden, rank, block, position, laneRows, 1u};
   CommandGraph graph;
-  graph.add("dspark_markov_step",
-            {logitBuffer, biasBuffer, streamBuffer, mixBuffer, markovBuffer, weightBuffer, tokens, confidence, previous},
-            params, {lanes, 1, 1}, {DSPARK_STEP_THREADS, 1, 1});
+  ops::DSparkMarkov::addStep(
+      graph, {logitBuffer, biasBuffer, streamBuffer, mixBuffer, markovBuffer, weightBuffer, tokens, confidence,
+              previous, candidates},
+      params);
   run(backend, graph);
   const std::vector<uint32_t> gotTokens = download<uint32_t>(tokens, lanes * proposals);
   const std::vector<float> gotConfidence = download<float>(confidence, lanes * proposals);
   const std::vector<uint32_t> gotPrevious = download<uint32_t>(previous, lanes);
+  const std::vector<DSparkCandidate> gotCandidates =
+      download<DSparkCandidate>(candidates, size_t(lanes) * proposals * DSPARK_TOP_CANDIDATES);
   bool tokensOk = true, confidenceOk = true, untouched = true;
   double worst = 0.0;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
@@ -899,6 +938,25 @@ void markovStepTest(MetalBackend &backend, uint32_t position) {
       }
       tokensOk = tokensOk && gotTokens[index] == want;
       worst = std::max(worst, std::fabs(gotConfidence[index] - sigmoidScore));
+      // 校验提取的 64 个候选包含全局偏置胜者与全局原始基础 logit 胜者，且基础 logit 精确。
+      uint32_t rawWant = 0;
+      float rawBest = -INFINITY;
+      for (uint32_t token = 0; token < vocabulary; ++token) {
+        const float raw = logits[row * vocabulary + token];
+        if (raw > rawBest) rawBest = raw, rawWant = token;
+      }
+      bool hasBiasedWinner = false, hasRawWinner = false, logitsExact = true;
+      const DSparkCandidate *stepCand = gotCandidates.data() + index * DSPARK_TOP_CANDIDATES;
+      for (uint32_t c = 0; c < DSPARK_TOP_CANDIDATES; ++c) {
+        if (stepCand[c].token >= vocabulary) {
+          logitsExact = false;
+          continue;
+        }
+        logitsExact = logitsExact && stepCand[c].base_logit == logits[row * vocabulary + stepCand[c].token];
+        if (stepCand[c].token == want) hasBiasedWinner = true;
+        if (stepCand[c].token == rawWant) hasRawWinner = true;
+      }
+      tokensOk = tokensOk && hasBiasedWinner && hasRawWinner && logitsExact;
     }
   }
   confidenceOk = worst <= 1e-5;
@@ -2203,7 +2261,7 @@ void bench(MetalBackend &backend) {
       ops::ManifoldHyperConnection::addMix(g, streams, fn, scale, base, chunks, mixes, kShape, rows);
     }) << " us\n";
     // The mix's passes alone.
-    const ManifoldHyperParams mixParams{rows, kHidden, kShape.iterations, kShape.hcEpsilon, kShape.normEpsilon};
+    const ManifoldHyperParams mixParams{rows, kHidden, kShape.iterations, kShape.hcEpsilon, kShape.normEpsilon, 0u};
     std::cout << "  partial pass: " << microseconds(backend, [&](CommandGraph &g) {
       g.add("mhc_mix_partial", {streams, fn, chunks}, mixParams,
             {(rows + MHC_MIX_ROWS - 1) / MHC_MIX_ROWS, (kWidth + MHC_MIX_CHUNK - 1) / MHC_MIX_CHUNK, 1},
@@ -2478,6 +2536,197 @@ void bench(MetalBackend &backend) {
   }
 }
 
+// 功能：逐比特校验解码小算子融合核（latent_rotation_f32_dual_out、latent_rotation_qkv、
+//      latent_attention_sum_rot_fp8、latent_ring_update_batched 与 latent_open_commit_batched）与分步核一致。
+// 参数：backend Metal 后端。
+// 返回值：无。
+void decodeRotationAndCommitFusionTest(MetalBackend &backend) {
+  std::mt19937 rng(4242);
+  constexpr uint32_t kRows = 6, kHeadsQ = 64, kHeadsIdx = 32, kDimQ = 512, kDimIdx = 128, kPairs = 32;
+  const std::vector<float> freqs = randoms(rng, kPairs, 0.05f), yarnFreqs = randoms(rng, kPairs, 0.02f),
+                           kvNorm = randoms(rng, kDimQ, 1.0f);
+  const std::vector<uint32_t> pos{0, 1, 127, 4096, 65535, 524287};
+  MetalBuffer freqsBuf = upload(backend, freqs), yarnBuf = upload(backend, yarnFreqs), normBuf = upload(backend, kvNorm),
+              posBuf = upload(backend, pos);
+
+  // 1) latent_rotation_f32_dual_out vs 两次独立 latent_rotation_f32。
+  {
+    const std::vector<float> pooled = randoms(rng, size_t(kRows) * kDimQ, 1.5f);
+    MetalBuffer pooledBuf = upload(backend, pooled),
+                refNorm = scratch(backend, uint64_t{kRows} * kDimQ * 2),
+                refRot = scratch(backend, uint64_t{kRows} * kDimQ * 2),
+                gotNorm = scratch(backend, uint64_t{kRows} * kDimQ * 2),
+                gotRot = scratch(backend, uint64_t{kRows} * kDimQ * 2);
+    CommandGraph g;
+    ops::LatentRotation::add(g, pooledBuf, true, normBuf, yarnBuf, posBuf, refNorm,
+                             {1, kDimQ, 0, false, ops::LatentRounding::None, true, 1e-20f}, kRows);
+    ops::LatentRotation::add(g, pooledBuf, true, normBuf, yarnBuf, posBuf, refRot,
+                             {1, kDimQ, kPairs, false, ops::LatentRounding::Fp4E4m3Scale, true, 1e-20f}, kRows);
+    ops::LatentRotation::addDualOut(g, pooledBuf, normBuf, yarnBuf, posBuf, gotNorm, gotRot,
+                                    {1, kDimQ, kPairs, false, ops::LatentRounding::Fp4E4m3Scale, true, 1e-20f}, kRows);
+    run(backend, g);
+    check(download<uint16_t>(refNorm, size_t(kRows) * kDimQ) == download<uint16_t>(gotNorm, size_t(kRows) * kDimQ) &&
+              download<uint16_t>(refRot, size_t(kRows) * kDimQ) == download<uint16_t>(gotRot, size_t(kRows) * kDimQ),
+          "latent_rotation_f32_dual_out bit-identical to two separate rotations");
+  }
+
+  // 2) latent_rotation_qkv（无索引器与含 32 头索引器两种形态）vs 三次独立旋转。
+  for (uint32_t idxHeads : {0u, kHeadsIdx}) {
+    std::vector<uint16_t> kvRaw(size_t(kRows) * kDimQ), qIn(size_t(kRows) * kHeadsQ * kDimQ);
+    for (uint16_t &v : kvRaw) v = bf16(std::normal_distribution<float>(0.0f, 1.2f)(rng));
+    for (uint16_t &v : qIn) v = bf16(std::normal_distribution<float>(0.0f, 1.2f)(rng));
+    const std::vector<float> idxIn = randoms(rng, size_t(kRows) * kHeadsIdx * kDimIdx, 1.1f);
+    MetalBuffer kvRawBuf = upload(backend, kvRaw), qSrcBuf = upload(backend, qIn), qFusedBuf = upload(backend, qIn),
+                idxInBuf = upload(backend, idxIn),
+                refKv = scratch(backend, uint64_t{kRows} * kDimQ * 2),
+                gotKv = scratch(backend, uint64_t{kRows} * kDimQ * 2),
+                refQ = scratch(backend, uint64_t{kRows} * kHeadsQ * kDimQ * 2),
+                refIdx = scratch(backend, uint64_t{kRows} * kHeadsIdx * kDimIdx * 2),
+                gotIdx = scratch(backend, uint64_t{kRows} * kHeadsIdx * kDimIdx * 2);
+    CommandGraph g;
+    ops::LatentRotation::add(g, kvRawBuf, false, normBuf, freqsBuf, posBuf, refKv,
+                             {1, kDimQ, kPairs, false, ops::LatentRounding::Fp8, true, 1e-20f}, kRows);
+    ops::LatentRotation::add(g, qSrcBuf, false, normBuf, freqsBuf, posBuf, refQ,
+                             {kHeadsQ, kDimQ, kPairs, false, ops::LatentRounding::None, false, 0.0f}, kRows);
+    if (idxHeads)
+      ops::LatentRotation::add(g, idxInBuf, true, normBuf, yarnBuf, posBuf, refIdx,
+                               {idxHeads, kDimIdx, kPairs, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0f},
+                               kRows);
+    ops::LatentRotation::addFusedQkv(
+        g,
+        {.kvRaw = kvRawBuf,
+         .kvNorm = normBuf,
+         .kvOut = gotKv,
+         .qInOut = qFusedBuf,
+         .idxIn = idxHeads ? idxInBuf : MetalBuffer{},
+         .idxOut = idxHeads ? gotIdx : MetalBuffer{},
+         .qkvFrequencies = freqsBuf,
+         .idxFrequencies = yarnBuf,
+         .positions = posBuf},
+        kRows, kHeadsQ, kDimQ, idxHeads, kDimIdx, kPairs, 1e-20f);
+    run(backend, g);
+    const bool sameIdx = !idxHeads || download<uint16_t>(refIdx, size_t(kRows) * idxHeads * kDimIdx) ==
+                                          download<uint16_t>(gotIdx, size_t(kRows) * idxHeads * kDimIdx);
+    check(download<uint16_t>(refKv, size_t(kRows) * kDimQ) == download<uint16_t>(gotKv, size_t(kRows) * kDimQ) &&
+              download<uint16_t>(refQ, size_t(kRows) * kHeadsQ * kDimQ) ==
+                  download<uint16_t>(qFusedBuf, size_t(kRows) * kHeadsQ * kDimQ) &&
+              sameIdx,
+          "latent_rotation_qkv bit-identical to separate rotations, idxHeads=" + std::to_string(idxHeads));
+  }
+
+  // 3) latent_attention_sum_rot_fp8（分组主序 8 组、步长 128）vs latent_attention_sum + latent_rotation_f32。
+  {
+    constexpr uint32_t kGroups = 8, kGroupStride = 128, kKeys = 640;
+    std::vector<uint16_t> qVec(size_t(kRows) * kHeadsQ * kDimQ), winVec(size_t(512) * kDimQ),
+        compVec(size_t(1024) * kDimQ);
+    for (uint16_t &v : qVec) v = bf16(std::normal_distribution<float>(0.0f, 0.5f)(rng));
+    for (uint16_t &v : winVec) v = bf16(std::normal_distribution<float>(0.0f, 0.5f)(rng));
+    for (uint16_t &v : compVec) v = bf16(std::normal_distribution<float>(0.0f, 0.5f)(rng));
+    const std::vector<float> sinksVec = randoms(rng, kHeadsQ, 0.5f);
+    std::vector<uint32_t> indices(size_t(kRows) * kKeys), counts(kRows, kKeys);
+    for (uint32_t r = 0; r < kRows; ++r)
+      for (uint32_t k = 0; k < kKeys; ++k)
+        indices[size_t(r) * kKeys + k] = k < 512 ? (k | LATENT_ATTENTION_WINDOW_KEY) : (k - 512);
+    const bool nax = backend.capabilities().appleGpuFamily >= 10;
+    MetalBuffer qBuf = upload(backend, qVec), winBuf = upload(backend, winVec), compBuf = upload(backend, compVec),
+                sinksBuf = upload(backend, sinksVec), idxBuf = upload(backend, indices), cntBuf = upload(backend, counts),
+                scoresA = scratch(backend, uint64_t{kRows} * kHeadsQ * kKeys * 4),
+                scoresB = scratch(backend, uint64_t{kRows} * kHeadsQ * kKeys * 4),
+                partsA = scratch(backend, uint64_t{64} * kHeadsQ * kDimQ * 4),
+                partsB = scratch(backend, uint64_t{64} * kHeadsQ * kDimQ * 4),
+                outA = scratch(backend, uint64_t{kRows} * kHeadsQ * kDimQ * 4),
+                outB = scratch(backend, uint64_t{kRows} * kHeadsQ * kDimQ * 4),
+                refRot = scratch(backend, uint64_t{kGroupStride} * kHeadsQ * kDimQ * 2),
+                gotRot = scratch(backend, uint64_t{kGroupStride} * kHeadsQ * kDimQ * 2);
+    std::memset(refRot.contents(), 0, refRot.sizeBytes());
+    std::memset(gotRot.contents(), 0, gotRot.sizeBytes());
+    const ops::LatentAttention::OutputRotation rot{
+        .frequencies = freqsBuf,
+        .positions = posBuf,
+        .rotatedOut = gotRot,
+        .ropePairs = kPairs,
+        .outputGroups = kGroups,
+        .outputRowStride = kGroupStride,
+    };
+    CommandGraph g;
+    ops::LatentAttention::add(g, qBuf, winBuf, compBuf, idxBuf, cntBuf, sinksBuf, scoresA, partsA, outA, kHeadsQ, kKeys,
+                              1.0f / std::sqrt(512.0f), kRows, nax, nullptr);
+    ops::LatentRotation::add(g, outA, true, normBuf, freqsBuf, posBuf, refRot,
+                             {kHeadsQ, kDimQ, kPairs, true, ops::LatentRounding::Fp8, false, 0.0f, kGroups,
+                              kGroupStride},
+                             kRows);
+    const bool fused = ops::LatentAttention::add(g, qBuf, winBuf, compBuf, idxBuf, cntBuf, sinksBuf, scoresB, partsB,
+                                                 outB, kHeadsQ, kKeys, 1.0f / std::sqrt(512.0f), kRows, nax, &rot);
+    run(backend, g);
+    check(fused && download<uint16_t>(refRot, size_t(kGroupStride) * kHeadsQ * kDimQ) ==
+                       download<uint16_t>(gotRot, size_t(kGroupStride) * kHeadsQ * kDimQ),
+          "latent_attention_sum_rot_fp8 bit-identical to sum + grouped inverse rotation");
+  }
+
+  // 4) latent_ring_update_batched（跨层双缓冲 + 单层原地）与 latent_open_commit_batched 逐比特校验。
+  {
+    constexpr uint32_t kLayers = 4, kLanesTest = 4, kStride = 6, kLayerStride = 32, kRing = 64, kPaired = 3,
+                       kMaxLanes = 8, kSrcRows = 17;
+    constexpr uint32_t kRingBytes = kRing * kDimQ * 2, kAuxOpenOff = kLayers * kRingBytes,
+                       kAuxBytes = kAuxOpenOff + kPaired * 2 * kDimQ * 4;
+    std::vector<uint16_t> stepVec(size_t(kLayers) * kLayerStride * kDimQ);
+    for (uint16_t &v : stepVec) v = bf16(std::normal_distribution<float>(0.0f, 1.0f)(rng));
+    const std::vector<float> srcKvVec = randoms(rng, size_t(kPaired) * kMaxLanes * kSrcRows * kDimQ, 1.0f),
+                             srcGateVec = randoms(rng, size_t(kPaired) * kMaxLanes * kSrcRows * kDimQ, 1.0f);
+    const std::vector<uint32_t> retained{0b001111u, 0b000001u, 0b111111u, 0b000111u};
+    const std::array<uint32_t, kLanesTest> committed{10, 63, 128, 0};
+    MetalBuffer stepBuf = upload(backend, stepVec), srcKvBuf = upload(backend, srcKvVec),
+                srcGateBuf = upload(backend, srcGateVec), retBuf = upload(backend, retained);
+    std::vector<MetalBuffer> auxIn, refAuxOut, gotAuxOut, refInplace, gotInplace;
+    for (uint32_t l = 0; l < kLanesTest; ++l) {
+      std::vector<uint8_t> initAux(kAuxBytes);
+      for (uint8_t &b : initAux) b = static_cast<uint8_t>(rng() & 0xFFu);
+      auxIn.push_back(upload(backend, initAux));
+      refAuxOut.push_back(upload(backend, initAux));
+      gotAuxOut.push_back(upload(backend, initAux));
+      std::vector<uint16_t> initInplace(size_t(kRing) * kDimQ);
+      for (uint16_t &v : initInplace) v = bf16(std::normal_distribution<float>(0.0f, 1.0f)(rng));
+      refInplace.push_back(upload(backend, initInplace));
+      gotInplace.push_back(upload(backend, initInplace));
+    }
+    CommandGraph g;
+    for (uint32_t l = 0; l < kLanesTest; ++l) {
+      for (uint32_t layer = 0; layer < kLayers; ++layer) {
+        ops::LatentAttention::addRingUpdate(
+            g, backend.view(auxIn[l], layer * kRingBytes, kRingBytes),
+            backend.view(stepBuf, (uint64_t{layer} * kLayerStride + l * kStride) * kDimQ * 2,
+                         uint64_t{kStride} * kDimQ * 2),
+            backend.view(refAuxOut[l], layer * kRingBytes, kRingBytes), retBuf, committed[l], kStride, kRing, l);
+      }
+      for (uint32_t p = 0; p < kPaired; ++p) {
+        const uint64_t laneBytes = uint64_t{kSrcRows} * kDimQ * 4;
+        const uint64_t at = (uint64_t{p} * kMaxLanes + l) * laneBytes;
+        ops::LatentAttention::addOpenCommit(
+            g, backend.view(srcKvBuf, at, laneBytes), backend.view(srcGateBuf, at, laneBytes),
+            backend.view(refAuxOut[l], kAuxOpenOff + p * 2 * kDimQ * 4, 2 * kDimQ * 4), retBuf, committed[l], kDimQ, l);
+      }
+      ops::LatentAttention::addRingUpdate(
+          g, refInplace[l], backend.view(stepBuf, uint64_t{l} * kStride * kDimQ * 2, uint64_t{kStride} * kDimQ * 2),
+          refInplace[l], retBuf, committed[l], kStride, kRing, l);
+    }
+    ops::LatentAttention::addRingUpdateBatched(g, auxIn, gotAuxOut, stepBuf, retBuf, committed, kStride, kLayerStride,
+                                               kRing, kLayers, kRingBytes);
+    ops::LatentAttention::addOpenCommitBatched(g, srcKvBuf, srcGateBuf, gotAuxOut, retBuf, committed, kDimQ, kPaired,
+                                               kMaxLanes, kSrcRows, kAuxOpenOff);
+    ops::LatentAttention::addRingUpdateBatched(
+        g, gotInplace, {}, backend.view(stepBuf, 0, uint64_t{kLanesTest} * kStride * kDimQ * 2), retBuf, committed,
+        kStride, kLanesTest * kStride, kRing, 1u, 0u);
+    run(backend, g);
+    bool allMatch = true;
+    for (uint32_t l = 0; l < kLanesTest; ++l) {
+      allMatch = allMatch && download<uint8_t>(refAuxOut[l], kAuxBytes) == download<uint8_t>(gotAuxOut[l], kAuxBytes);
+      allMatch = allMatch && download<uint16_t>(refInplace[l], size_t(kRing) * kDimQ) ==
+                                 download<uint16_t>(gotInplace[l], size_t(kRing) * kDimQ);
+    }
+    check(allMatch, "latent_ring_update_batched and latent_open_commit_batched bit-identical to serial commits");
+  }
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2492,7 +2741,9 @@ int main(int argc, const char *argv[]) {
       }
       // One row, a mix threadgroup's rows exactly and across groups.
       for (uint32_t rows : {1u, 3u, 4u, 5u, 9u}) manifoldHyperTest(backend, rows);
-      for (uint32_t rows : {1u, 13u, 128u, 131u}) manifoldHyperFusionTest(backend, rows);
+      manifoldHyperMixFusedTest(backend);
+      for (uint32_t rows : {1u, 6u, 8u, 13u, 16u, 64u, 128u, 131u}) manifoldHyperFusionTest(backend, rows);
+      decodeRotationAndCommitFusionTest(backend);
       for (uint32_t rows : {1u, 8u, 33u}) routerTest(backend, rows);
       // A decode row's full keys; a row of its own latent alone; a verify
       // step's and a prefill chunk's rows of every count.

@@ -73,15 +73,26 @@ struct DSparkWeights final {
   // drafted token from its row's output and the Markov embedding of the
   // token before it.
   metal::MetalBuffer confidence;
+  // 草稿专用量化词表头（默认 MXFP4，可由 SPLASH_DSPARK_LM_HEAD=mxfp4|mxfp8|target 切换）；为空时复用目标模型 logitsProjection。
+  std::optional<ops::Projection> lmHead;
   // The identity table of its routed experts' slots, which load with their
   // layers.
   metal::MetalBuffer expertSlots;
   std::vector<WeightFileRecord> files;
 };
 
+// 功能：计算 DSpark 草稿专用量化 lm_head 镜像（draft/dspark-lm-head.bin）的字节数；复用目标头时返回 0。
+// 参数：targetDirectory 目标权重目录（root / "target"）；targetIsGguf 目标是否为 GGUF 源；layout DSpark 布局。
+// 返回值：草稿专用 lm_head 镜像的字节数。
+[[nodiscard]] uint64_t dsparkLmHeadImageBytes(const std::filesystem::path &targetDirectory, bool targetIsGguf,
+                                              const DSparkLayout &layout);
+
 // Loads the DSpark of `layout` from its GGUF at `path`
-// (gguf::planDSparkImages) into `images`, every expert with its layer.
+// (gguf::planDSparkImages) into `images`, every expert with its layer, and
+// when `targetDirectory` is given, its quantized lm_head image if enabled.
 [[nodiscard]] DSparkWeights loadDSparkWeights(metal::MetalBackend &backend, WeightImages &images,
-                                              const std::filesystem::path &path, const DSparkLayout &layout);
+                                              const std::filesystem::path &path, const DSparkLayout &layout,
+                                              const std::filesystem::path *targetDirectory = nullptr,
+                                              bool targetIsGguf = false);
 
 } // namespace splash::model

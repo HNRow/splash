@@ -170,6 +170,14 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   uint64_t draftScratchBytes = 0;
 
   void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
+  // 功能：在 finish() 之后补充注册仅在解码期派发的附加投影（如 DSpark 专用量化 lm_head），并保持有序去重。
+  // 参数：projection 待加入解码投影列表的投影算子。
+  // 返回值：无。
+  void includeDecode(const ops::Projection &projection) {
+    decodeProjections.push_back(projection.shape());
+    std::sort(decodeProjections.begin(), decodeProjections.end());
+    decodeProjections.erase(std::unique(decodeProjections.begin(), decodeProjections.end()), decodeProjections.end());
+  }
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
 
   // The window the target serves with its RoPE scaling, which everything

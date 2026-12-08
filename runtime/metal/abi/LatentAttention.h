@@ -172,3 +172,44 @@ struct LatentLaneRowsParams {
 };
 
 static_assert(sizeof(LatentLaneRowsParams) == 20 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH, "latent lane rows parameters are 36 bytes on both sides");
+
+// Split-K 值加权求和融合逆向 RoPE、FP8 网格舍入及分组主序输出参数（latent_attention_sum_rot_fp8）。
+struct LatentAttentionSumRotParams {
+  uint32_t rows;
+  uint32_t heads;
+  uint32_t splits;
+  uint32_t rope_pairs;
+  uint32_t output_groups;
+  uint32_t output_row_stride;
+};
+
+static_assert(sizeof(LatentAttentionSumRotParams) == 24,
+              "latent attention sum+rotation parameters are 24 bytes on both sides");
+
+// 多层多道合并窗口环提交参数（latent_ring_update_batched，地址表存放各道或各(层,道)环基址）。
+struct LatentRingBatchedParams {
+  uint32_t ring;
+  uint32_t layers;
+  uint32_t lanes;
+  uint32_t stride;
+  uint32_t layer_row_stride;
+  uint32_t ring_layer_bytes;
+  uint32_t committed[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(LatentRingBatchedParams) == 24 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "batched latent ring parameters match on both sides");
+
+// 多源多道合并配对开放组提交参数（latent_open_commit_batched，地址表存放各道辅助状态基址）。
+struct LatentOpenBatchedParams {
+  uint32_t width;
+  uint32_t paired_count;
+  uint32_t lanes;
+  uint32_t max_lanes;
+  uint32_t source_rows;
+  uint32_t aux_open_offset;
+  uint32_t committed[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(LatentOpenBatchedParams) == 24 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "batched latent open group parameters match on both sides");

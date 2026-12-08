@@ -1,5 +1,6 @@
 #include "metal/abi/ManifoldHyperConnection.h"
 #include "metal/kernels/common/activation.h"
+#include "metal/kernels/common/split_reduce.h"
 
 #include <metal_stdlib>
 
@@ -127,6 +128,93 @@ kernel void mhc_mix_finish(device const float *chunks [[buffer(0)]],
     v /= column + p.hc_epsilon;
   }
   if (comb) out[k] = v;
+}
+
+// 功能：单次派发融合流形超连接混合部分和（mhc_mix_partial）与跨块归约 Sinkhorn 平衡（mhc_mix_finish）。
+//      每个 (行组, 列块) 线程组将 4 行部分和通过 coherent(device) 写入 chunks，并经 split_arrive_last 选举
+//      最后到达的线程组；胜出线程组的前 4 个 simdgroup 并行按块序（reassociate(off)）累加并执行 Sinkhorn 迭代，
+//      与分步双核路径逐比特一致，每子层省去 1 次派发与栅栏。
+// 参数：streams 流形四流状态；fn 混合投影权重；chunks 部分和与尾部原子计数缓冲；scale/base 混合缩放与偏置；
+//      mixes 输出混合权重；p 形状与计数偏移参数；group/lane/sg 线程坐标。
+// 返回值：无。
+[[max_total_threads_per_threadgroup(MHC_THREADS)]]
+kernel void mhc_mix_fused(device const float *streams [[buffer(0)]],
+                          device const float *fn [[buffer(1)]],
+                          device coherent(device) float *chunks [[buffer(2)]],
+                          device const float *scale [[buffer(3)]],
+                          device const float *base [[buffer(4)]],
+                          device float *mixes [[buffer(5)]],
+                          constant ManifoldHyperParams &p [[buffer(6)]],
+                          uint2 group [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup uint arrival;
+  const uint first = group.x * kMixRows;
+  if (first >= p.rows) return;
+  const uint rows = min(kMixRows, p.rows - first);
+  const uint width = kStreams * p.hidden, count = (width + kChunk - 1) / kChunk;
+  const uint begin = group.y * kChunk, end = min(width, begin + kChunk);
+  device const float *mix_fn = fn + ulong(sg) * kSimdgroupMixes * width;
+  float4 dots[kMixRows][kSimdgroupMixes];
+  float4 squares = 0.0f;
+  for (uint r = 0; r < kMixRows; ++r)
+    for (uint k = 0; k < kSimdgroupMixes; ++k) dots[r][k] = 0.0f;
+  for (uint step = 0; step < kChunk / 128; ++step) {
+    const uint c = begin + step * 128 + lane * 4;
+    if (c >= end) break;
+    float4 x[kMixRows];
+    for (uint r = 0; r < kMixRows; ++r) {
+      x[r] = r < rows ? *reinterpret_cast<device const float4 *>(streams + ulong(first + r) * width + c) : 0.0f;
+      if (r == sg) squares = fma(x[r], x[r], squares);
+    }
+    for (uint k = 0; k < kSimdgroupMixes; ++k) {
+      const float4 w = *reinterpret_cast<device const float4 *>(mix_fn + ulong(k) * width + c);
+      for (uint r = 0; r < kMixRows; ++r) dots[r][k] = fma(x[r], w, dots[r][k]);
+    }
+  }
+  device coherent(device) float *row_chunks = chunks + (ulong(first) * count + group.y) * kRowPartials;
+  for (uint r = 0; r < kMixRows; ++r)
+    for (uint k = 0; k < kSimdgroupMixes; ++k) {
+      const float4 d = dots[r][k];
+      const float sum = simd_sum((d.x + d.y) + (d.z + d.w));
+      if (lane == 0 && r < rows) row_chunks[ulong(r) * count * kRowPartials + sg * kSimdgroupMixes + k] = sum;
+    }
+  // 不可提前 return：整组 256 个线程必须共同执行 split_arrive_last 内的线程组栅栏。
+  if (sg < rows) {
+    const float sum = simd_sum((squares.x + squares.y) + (squares.z + squares.w));
+    if (lane == 0) row_chunks[ulong(sg) * count * kRowPartials + kMixes] = sum;
+  }
+  const uint tid = sg * 32u + lane;
+  device atomic_uint *counter =
+      reinterpret_cast<device atomic_uint *>(chunks + p.counter_offset) + group.x;
+  if (!split_arrive_last(counter, count, tid, &arrival)) return;
+  if (sg < rows) {
+    const uint row = first + sg;
+    device coherent(device) const float *row_base = chunks + ulong(row) * count * kRowPartials;
+    const bool comb = lane >= kCombLane;
+    const uint k = comb ? kComb + lane - kCombLane : lane == kSquaresLane ? kMixes : lane;
+    float m = 0.0f;
+    if (comb || lane <= kSquaresLane) {
+#pragma clang fp reassociate(off)
+      for (uint c = 0; c < count; ++c) m += row_base[c * kRowPartials + k];
+    }
+    m *= rsqrt(simd_shuffle(m, kSquaresLane) / float(width) + p.norm_epsilon);
+    device float *out = mixes + ulong(row) * kMixes;
+    if (lane < kStreams) out[lane] = splash_sigmoid(m * scale[0] + base[lane]) + p.hc_epsilon;
+    else if (lane < kComb) out[lane] = 2.0f * splash_sigmoid(m * scale[1] + base[lane]);
+    float v = m * scale[2] + base[comb ? k : 0];
+    v = exp(v - quad_max(v));
+    v = v / quad_sum(v) + p.hc_epsilon;
+    for (uint iteration = 0; iteration < p.iterations; ++iteration) {
+      if (iteration > 0) v /= quad_sum(v) + p.hc_epsilon;
+      float column = v + simd_shuffle_xor(v, kStreams);
+      column += simd_shuffle_xor(column, 2 * kStreams);
+      v /= column + p.hc_epsilon;
+    }
+    if (comb) out[k] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_none);
+  split_release(counter, tid);
 }
 
 // The streams of each row, copies of its embedding (bf16 [rows][hidden]). A
@@ -356,12 +444,13 @@ kernel void mhc_post_vec4_row(device float4 *streams [[buffer(0)]],
   }
 }
 
-// 功能：大批量（rows >= 128）融合子层后残差更新与下一子层的前混合 RMSNorm：每行只读一次四流，
-//      与 mhc_post_vec4_row 后接 mhc_pre_norm_vec4（同一 mixes 的 pre 权重）逐比特一致。
+// 功能：融合子层后残差更新与下一子层的前混合 RMSNorm（全行数启用）：每行只读一次四流，
+//      与 mhc_post_vec4 / mhc_post_vec4_row 后接 mhc_pre_norm_vec4（同一 mixes 的 pre 权重）逐比特一致。
 //      线程到列的划分与两核相同（d4 = tid + i * kThreads），平方和归约顺序亦相同。
 // 参数：streams 流形状态（原地更新）；branch 子层输出；mixes 混合权重（post/comb 用于残差，pre 用于下一子层输入）；
 //      norm 下一子层 RMSNorm 权重；output 下一子层输入（bf16）；p 形状参数；row/tid/lane/sg 线程坐标。
 // 返回值：无。
+[[max_total_threads_per_threadgroup(MHC_THREADS)]]
 kernel void mhc_post_pre_norm_vec4_row(device float4 *streams [[buffer(0)]],
                                        device const bfloat4 *branch [[buffer(1)]],
                                        device const float *mixes [[buffer(2)]],

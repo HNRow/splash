@@ -50,3 +50,18 @@ struct LatentRotationParams {
 
 static_assert(sizeof(LatentRotationParams) == 40,
               "latent rotation parameters are 40 bytes on both sides");
+
+// 解码步单层 KV 隐向量 + 查询头原地尾部 RoPE + 可选索引器查询头的三合一旋转参数（latent_rotation_qkv）。
+struct LatentQkvRotationParams {
+  uint32_t rows;
+  uint32_t q_heads;
+  uint32_t idx_heads;
+  uint32_t qkv_width;
+  uint32_t idx_width;
+  uint32_t rope_pairs;
+  float norm_epsilon;
+  uint32_t pad;
+};
+
+static_assert(sizeof(LatentQkvRotationParams) == 32,
+              "latent QKV rotation parameters are 32 bytes on both sides");

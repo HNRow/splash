@@ -854,6 +854,11 @@ int main(int argc, char **argv) {
           const std::string_view value(argv[index + 1]);
           if (value != "on" && value != "off") throw std::invalid_argument("--group-prefill takes on or off");
           gGroupPrefill = value == "on";
+        } else if (option == "--online-markov") {
+          const std::string_view value(argv[index + 1]);
+          if (value != "on" && value != "off") throw std::invalid_argument("--online-markov takes on or off");
+          setenv("SPLASH_DS41_ONLINE_MARKOV", value == "on" ? "1" : "0", 1);
+          textOptions = true;
         } else if (option == "--warmups" || option == "--step-log" || option == "--block-plans" ||
                    option == "--serving-check") {
           const std::string_view value(argv[index + 1]);

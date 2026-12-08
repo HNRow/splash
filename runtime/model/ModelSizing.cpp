@@ -105,11 +105,12 @@ void addEngramTables(StreamableWeights &weights, const DeepSeek41Layout &layout,
   sizeTableStores(weights, rowBytes, streamedTableRows(layout));
 }
 
-// The bytes of the images of DSpark's GGUF in `directory`, its experts
-// with its layers.
-uint64_t dsparkImageBytes(const std::filesystem::path &directory, const ModelDescriptor &descriptor) {
+// The bytes of the images of DSpark's GGUF in `root / "draft"`, its experts
+// with its layers, plus its own quantized lm_head image when built from
+// `root / "target"`.
+uint64_t dsparkImageBytes(const std::filesystem::path &root, const ModelDescriptor &descriptor) {
   const auto *target = std::get_if<DeepSeek41Layout>(&descriptor.target);
-  const std::optional<std::filesystem::path> path = findDSparkGguf(directory);
+  const std::optional<std::filesystem::path> path = findDSparkGguf(root / "draft");
   if (!target || !path) throw std::invalid_argument("a DSpark draft serves DeepSeek-V4.1 from its GGUF in draft/");
   const OpenGguf file(std::vector<std::filesystem::path>{*path});
   const DSparkLayout layout = readDSparkLayout(file.file(), *target);
@@ -117,6 +118,7 @@ uint64_t dsparkImageBytes(const std::filesystem::path &directory, const ModelDes
   for (const gguf::Image &image :
        gguf::planDSparkImages(file.file(), layout.layers, layout.targetLayerCount, layout.markovRank))
     bytes += image.bytes;
+  bytes += dsparkLmHeadImageBytes(root / "target", descriptor.targetSource == TargetSource::Gguf, layout);
   return bytes;
 }
 
@@ -155,7 +157,7 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
       },
       descriptor.target);
   if (descriptor.draft.dflash()) result.loadedBytes += draftImageBytes(root / "draft", descriptor.draft);
-  if (descriptor.draft.dspark()) result.loadedBytes += dsparkImageBytes(root / "draft", descriptor);
+  if (descriptor.draft.dspark()) result.loadedBytes += dsparkImageBytes(root, descriptor);
   if (descriptor.loopAdapter)
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
   // The tower's image as its source writes it: an Inkling mmproj's Q8_0

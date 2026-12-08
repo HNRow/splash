@@ -26,6 +26,8 @@ struct DSparkStepBuffers final {
   metal::MetalBuffer proposedTokens;
   metal::MetalBuffer confidence;
   metal::MetalBuffer previous;
+  // 可选候选输出缓冲 [lanes][SPLASH_DRAFT_PROPOSAL_TOKENS][DSPARK_TOP_CANDIDATES]；为空时绑定占位且不写入。
+  metal::MetalBuffer topCandidates{};
 };
 
 // A cycle's trees (DSparkTreeParams): the lanes' proposals and confidences

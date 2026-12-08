@@ -62,7 +62,9 @@ struct ManifoldHyperConnection final {
   static void addPostPreNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer branch,
                              metal::MetalBuffer mixes, metal::MetalBuffer norm, metal::MetalBuffer output,
                              ManifoldHyperShape shape, uint32_t rows);
-  // 融合开关（SPLASH_MHC_POST_PRE_NORM=0 关闭）。
+  // 混合单核融合开关（SPLASH_MHC_FUSED_MIX=0 关闭回退两步核）。
+  [[nodiscard]] static bool mixFusionEnabled() noexcept;
+  // 残差后更新+前归一化融合开关（SPLASH_MHC_POST_PRE_NORM=0 关闭）。
   [[nodiscard]] static bool postPreNormFusionEnabled() noexcept;
 };
 

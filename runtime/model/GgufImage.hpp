@@ -116,6 +116,8 @@ struct TensorRows {
   uint64_t first = 0; // the source row of image row 0
   uint32_t windows = 1;
   uint32_t window = 0;
+  // 为 true 时允许将 16 位浮点有损量化为 MXFP8 或 MXFP4 原生块（如 DSpark 草稿专用 lm_head）。
+  bool lossyFloat16 = false;
 
   [[nodiscard]] uint64_t imageRowBytes() const noexcept { return rowBytes / windows; }
 };

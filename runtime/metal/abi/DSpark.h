@@ -17,6 +17,15 @@
 
 // Threads of a lane's threadgroup of a step.
 #define DSPARK_STEP_THREADS 1024u
+// 每步由 32 个 simdgroup 零额外访存顺带提取的候选数（前 32 槽为各组偏置后胜者，后 32 槽为各组原始基础 logit 胜者）。
+#define DSPARK_TOP_CANDIDATES 64u
+
+struct DSparkCandidate {
+  uint32_t token;
+  float base_logit;
+};
+
+static_assert(sizeof(DSparkCandidate) == 8, "DSpark candidate entry is 8 bytes on both sides");
 
 // Step `position` of the chain of `lanes` lanes: rows of `lane_rows` a lane
 // of the logits (fp32 [rows][vocabulary]) and of the streams and mixes
@@ -33,9 +42,11 @@ struct DSparkStepParams {
   uint32_t block;
   uint32_t position;
   uint32_t lane_rows;
+  // 非 0 时将各 simdgroup 的偏置胜者与原始基础 logit 胜者写入候选缓冲供在线马尔可夫学习使用。
+  uint32_t record_candidates;
 };
 
-static_assert(sizeof(DSparkStepParams) == 28, "DSpark step parameters are 28 bytes on both sides");
+static_assert(sizeof(DSparkStepParams) == 32, "DSpark step parameters are 32 bytes on both sides");
 
 // Each lane's tree of a decode cycle (dspark_tree), in the selector's tree
 // buffers (ops::DraftSelectorBuffers: from row l * SPLASH_TARGET_VERIFY_ROWS,

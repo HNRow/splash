@@ -880,9 +880,11 @@ struct Runtime::Impl {
     if (value.model.draft.layout.dflash())
       draftModel.emplace(value.model.draft, value.backend, operators, targetModel->vocabularyProjection(),
                          geometry.target.draftVocabulary, geometry.target.logitFinish(), geometry.target.stopTokens);
-    if (value.model.dspark)
-      dsparkModel = std::make_unique<DSparkDraft>(*value.model.dspark, targetModel->vocabularyProjection(),
-                                                  value.backend, operators);
+    if (value.model.dspark) {
+      const ops::Projection &draftHead =
+          value.model.dspark->lmHead ? *value.model.dspark->lmHead : targetModel->vocabularyProjection();
+      dsparkModel = std::make_unique<DSparkDraft>(*value.model.dspark, draftHead, value.backend, operators);
+    }
     if (auto helperCfg = DeepSeek41RemotePrefill::configFromEnv()) {
       if (auto *ds41 = dynamic_cast<DeepSeek41Target *>(targetModel.get());
           ds41 && kvPages.layout().format == kv::Format::Fp4Packed && !aneFfn) {
@@ -3629,6 +3631,28 @@ struct Runtime::Impl {
       }
       verifyBudget->observe(std::span(observed).first(items.size()));
     }
+    if (dsparkModel && commits && !forcedStep) {
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+      if (!plainRows)
+#endif
+      {
+        for (uint32_t lane = 0; lane < items.size(); ++lane) {
+          const DecodeLaneResult &laneResult = lanes[lane];
+          const Request &entry = *laneResult.request;
+          if (entry.constraint != ConstraintMode::None || entry.id >= std::numeric_limits<uint64_t>::max() - 200)
+            continue;
+          const uint32_t size = std::min(
+              *contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size"),
+              ExecutionLimits::maximumVerifyRows);
+          const float *scores =
+              contents<float>(decodeArena->get(lane, DecodeTensor::DraftTreeScores), "draft tree scores");
+          if (size <= 1 || scores[2] < 0.0F) continue;
+          const uint32_t targetCount = std::min(laneResult.retained, laneResult.ownSelections);
+          if (targetCount)
+            dsparkModel->observeDecodeLane(lane, laneResult.currentAnchor, {retainedTokens(laneResult), targetCount});
+        }
+      }
+    }
     const AwakeClock::duration learned = AwakeClock::now() - learning;
 
     std::vector<ModelStepResult> results;
@@ -5508,9 +5532,10 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
   // DSpark's scratch is its own (DSparkDraft::scratchBytes), which its
   // weights size, as a plan before they load reads them
   // (QwenTargetGeometry::draftScratchBytes).
-  if (const auto *deepseek = std::get_if<DeepSeek41Weights>(&model.target); model.dspark && deepseek)
-    plan.sharedDecodePlannedAllocatedBytes +=
-        DSparkDraft::scratchBytes(*model.dspark, deepseek->logitsProjection, operators);
+  if (const auto *deepseek = std::get_if<DeepSeek41Weights>(&model.target); model.dspark && deepseek) {
+    const ops::Projection &draftHead = model.dspark->lmHead ? *model.dspark->lmHead : deepseek->logitsProjection;
+    plan.sharedDecodePlannedAllocatedBytes += DSparkDraft::scratchBytes(*model.dspark, draftHead, operators);
+  }
   return plan;
 }
 

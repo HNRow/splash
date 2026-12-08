@@ -116,22 +116,22 @@ void LatentAttention::addKeys(metal::CommandGraph &graph, metal::MetalBuffer pos
               keys.limits);
 }
 
-void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer window,
+bool LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, metal::MetalBuffer window,
                           metal::MetalBuffer compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                           metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
                           metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
-                          bool neuralAccelerator) {
-  add(graph, std::move(q), WindowLatents{.step = std::move(window), .ring = {}, .ringSlots = 0},
-      CompressedKeys{.pool = std::move(compressed), .pageTable = {}, .kv = {}}, std::move(indices), std::move(counts),
-      std::move(sinks), std::move(scores), std::move(parts), std::move(out), heads, keyStride, scale, rows,
-      neuralAccelerator);
+                          bool neuralAccelerator, const OutputRotation *rotation) {
+  return add(graph, std::move(q), WindowLatents{.step = std::move(window), .ring = {}, .ringSlots = 0},
+             CompressedKeys{.pool = std::move(compressed), .pageTable = {}, .kv = {}}, std::move(indices),
+             std::move(counts), std::move(sinks), std::move(scores), std::move(parts), std::move(out), heads, keyStride,
+             scale, rows, neuralAccelerator, rotation);
 }
 
-void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, const WindowLatents &window,
+bool LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, const WindowLatents &window,
                           const CompressedKeys &compressed, metal::MetalBuffer indices, metal::MetalBuffer counts,
                           metal::MetalBuffer sinks, metal::MetalBuffer scores, metal::MetalBuffer parts,
                           metal::MetalBuffer out, uint32_t heads, uint32_t keyStride, float scale, uint32_t rows,
-                          bool neuralAccelerator) {
+                          bool neuralAccelerator, const OutputRotation *rotation) {
   if (!rows || !heads || heads > LATENT_ATTENTION_MAX_HEADS || !keyStride || !window.step ||
       (window.ringSlots && !window.ring) || !compressed.pool == !compressed.pageTable)
     throw std::invalid_argument("invalid latent attention shape");
@@ -190,13 +190,34 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
               {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});
     graph.alternate(batchedValuesKernel);
     if (valSplits > 1u) {
+      if (rotation) {
+        const uint32_t outGroups = rotation->outputGroups ? rotation->outputGroups : 1u;
+        const uint32_t outStride = rotation->outputRowStride ? rotation->outputRowStride : rows;
+        requireBytes(rotation->frequencies, uint64_t{rotation->ropePairs} * sizeof(float),
+                     "latent attention sum rotation frequencies");
+        requireBytes(rotation->positions, uint64_t{rows} * sizeof(uint32_t),
+                     "latent attention sum rotation positions");
+        requireBytes(rotation->rotatedOut,
+                     uint64_t{outGroups > 1u ? outStride : rows} * heads * dim * sizeof(uint16_t),
+                     "latent attention sum rotated output");
+        const LatentAttentionSumRotParams rotParams{
+            rows, heads, valSplits, rotation->ropePairs, outGroups, outGroups > 1u ? outStride : rows};
+        graph.add("latent_attention_sum_rot_fp8",
+                  {std::move(parts), rotation->frequencies, rotation->positions, rotation->rotatedOut}, rotParams,
+                  {rows, (heads + 7u) / 8u, 1u}, {LATENT_ATTENTION_THREADS, 1, 1});
+        graph.alternate("latent_attention_sum");
+        graph.alternate("latent_rotation_f32");
+        return true;
+      }
       graph.add("latent_attention_sum", {std::move(parts), std::move(out)}, naxParams,
                 {rows, (heads * dim / 4 + LATENT_ATTENTION_THREADS - 1) / LATENT_ATTENTION_THREADS, 1},
                 {LATENT_ATTENTION_THREADS, 1, 1});
+      graph.alternate("latent_attention_sum_rot_fp8");
     } else {
       graph.alternate("latent_attention_sum");
+      graph.alternate("latent_attention_sum_rot_fp8");
     }
-    return;
+    return false;
   }
   if (rows > LATENT_ATTENTION_MAX_SPLITS) {
     graph.add(fp4 ? "latent_attention_scores_mma_paged_fp4"
@@ -210,7 +231,7 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
               {std::move(scores), window.step, keys, std::move(indices), std::move(counts), std::move(out), ring},
               params, {rows, LATENT_ATTENTION_DIM / LATENT_ATTENTION_MMA_VALUES, 1},
               {LATENT_ATTENTION_MMA_THREADS, 1, 1});
-    return;
+    return false;
   }
   graph.add(fp4 ? "latent_attention_scores_paged_fp4"
                 : (paged ? "latent_attention_scores_paged" : "latent_attention_scores"),
@@ -224,16 +245,30 @@ void LatentAttention::add(metal::CommandGraph &graph, metal::MetalBuffer q, cons
              ring},
             params, {rows, (heads + LATENT_ATTENTION_HEAD_BLOCK - 1) / LATENT_ATTENTION_HEAD_BLOCK, split},
             {LATENT_ATTENTION_VALUE_THREADS, 1, 1});
-  if (split > 1)
+  if (split > 1) {
+    if (rotation) {
+      const uint32_t outGroups = rotation->outputGroups ? rotation->outputGroups : 1u;
+      const uint32_t outStride = rotation->outputRowStride ? rotation->outputRowStride : rows;
+      const LatentAttentionSumRotParams rotParams{
+          rows, heads, split, rotation->ropePairs, outGroups, outGroups > 1u ? outStride : rows};
+      graph.add("latent_attention_sum_rot_fp8",
+                {std::move(parts), rotation->frequencies, rotation->positions, rotation->rotatedOut}, rotParams,
+                {rows, (heads + 7u) / 8u, 1u}, {LATENT_ATTENTION_THREADS, 1, 1});
+      graph.alternate("latent_attention_sum");
+      graph.alternate("latent_rotation_f32");
+      return true;
+    }
     graph.add("latent_attention_sum", {std::move(parts), std::move(out)}, params,
               {rows, (heads * dim / 4 + LATENT_ATTENTION_THREADS - 1) / LATENT_ATTENTION_THREADS, 1},
               {LATENT_ATTENTION_THREADS, 1, 1});
+  }
+  return false;
 }
 
-void LatentAttention::addBatched(metal::CommandGraph &graph, metal::MetalBuffer q, const BatchedLanes &lanes,
+bool LatentAttention::addBatched(metal::CommandGraph &graph, metal::MetalBuffer q, const BatchedLanes &lanes,
                                  metal::MetalBuffer indices, metal::MetalBuffer counts, metal::MetalBuffer sinks,
                                  metal::MetalBuffer scores, metal::MetalBuffer out, uint32_t heads, uint32_t keyStride,
-                                 float scale, metal::MetalBuffer parts) {
+                                 float scale, metal::MetalBuffer parts, const OutputRotation *rotation) {
   const auto laneCount = static_cast<uint32_t>(lanes.rings.size());
   if (!laneCount || laneCount > SPLASH_MAXIMUM_BATCH_WIDTH || lanes.compressed.size() != laneCount ||
       !lanes.laneRows || heads != LATENT_ATTENTION_NAX_HEADS || !keyStride || !lanes.step || !lanes.ringSlots)
@@ -284,10 +319,25 @@ void LatentAttention::addBatched(metal::CommandGraph &graph, metal::MetalBuffer 
             {LATENT_ATTENTION_NAX_VALUE_THREADS, 1, 1});
   graph.addresses(std::move(laneAddresses));
   if (valSplits > 1u) {
+    if (rotation) {
+      const uint32_t outGroups = rotation->outputGroups ? rotation->outputGroups : 1u;
+      const uint32_t outStride = rotation->outputRowStride ? rotation->outputRowStride : rows;
+      const LatentAttentionSumRotParams rotParams{
+          rows, heads, valSplits, rotation->ropePairs, outGroups, outGroups > 1u ? outStride : rows};
+      graph.add("latent_attention_sum_rot_fp8",
+                {std::move(parts), rotation->frequencies, rotation->positions, rotation->rotatedOut}, rotParams,
+                {rows, (heads + 7u) / 8u, 1u}, {LATENT_ATTENTION_THREADS, 1, 1});
+      graph.alternate("latent_attention_sum");
+      graph.alternate("latent_rotation_f32");
+      return true;
+    }
     graph.add("latent_attention_sum", {std::move(parts), std::move(out)}, base,
               {rows, (heads * dim / 4 + LATENT_ATTENTION_THREADS - 1) / LATENT_ATTENTION_THREADS, 1},
               {LATENT_ATTENTION_THREADS, 1, 1});
+  } else {
+    graph.alternate("latent_attention_sum_rot_fp8");
   }
+  return false;
 }
 
 void LatentAttention::addRingUpdate(metal::CommandGraph &graph, metal::MetalBuffer ringIn, metal::MetalBuffer step,
@@ -311,6 +361,77 @@ void LatentAttention::addOpenCommit(metal::CommandGraph &graph, metal::MetalBuff
   requireBytes(open, uint64_t{2} * width * sizeof(float), "latent open group");
   graph.add("latent_open_commit", {std::move(kv), std::move(gate), std::move(open), std::move(retained)},
             LatentOpenParams{committed, width, lane}, {(width + 63) / 64, 1, 1}, {64, 1, 1});
+}
+
+void LatentAttention::addRingUpdateBatched(metal::CommandGraph &graph, std::span<const metal::MetalBuffer> ringsIn,
+                                           std::span<const metal::MetalBuffer> ringsOut, metal::MetalBuffer step,
+                                           metal::MetalBuffer retained, std::span<const uint32_t> committed,
+                                           uint32_t stride, uint32_t layerRowStride, uint32_t ring, uint32_t layers,
+                                           uint32_t ringLayerBytes) {
+  const auto lanes = static_cast<uint32_t>(committed.size());
+  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !stride || !ring || !layers || !retained ||
+      layerRowStride < lanes * stride)
+    throw std::invalid_argument("invalid batched latent ring update");
+  constexpr uint64_t rowBytes = LATENT_ATTENTION_DIM * sizeof(uint16_t);
+  requireBytes(step, (uint64_t{layers - 1} * layerRowStride + uint64_t{lanes} * stride) * rowBytes,
+               "batched latent ring step");
+  requireBytes(retained, uint64_t{lanes} * sizeof(uint32_t), "batched latent ring retained");
+  auto addresses = std::make_shared<std::vector<metal::MetalBuffer>>();
+  if (ringLayerBytes) {
+    if (ringsIn.size() != lanes || ringsOut.size() != lanes)
+      throw std::invalid_argument("batched latent ring buffers mismatch lanes");
+    addresses->reserve(size_t(lanes) * 2);
+    const uint64_t needed = uint64_t{layers - 1} * ringLayerBytes + ring * rowBytes;
+    for (uint32_t l = 0; l < lanes; ++l) {
+      requireBytes(ringsIn[l], needed, "batched latent ring in");
+      addresses->push_back(ringsIn[l]);
+    }
+    for (uint32_t l = 0; l < lanes; ++l) {
+      requireBytes(ringsOut[l], needed, "batched latent ring out");
+      addresses->push_back(ringsOut[l]);
+    }
+  } else {
+    if (ringsIn.size() != size_t(layers) * lanes || !ringsOut.empty())
+      throw std::invalid_argument("batched in-place latent ring buffers mismatch");
+    addresses->reserve(ringsIn.size());
+    for (const metal::MetalBuffer &buf : ringsIn) {
+      requireBytes(buf, ring * rowBytes, "batched in-place latent ring");
+      addresses->push_back(buf);
+    }
+  }
+  LatentRingBatchedParams params{ring, layers, lanes, stride, layerRowStride, ringLayerBytes, {}};
+  std::copy(committed.begin(), committed.end(), params.committed);
+  graph.add("latent_ring_update_batched", {std::move(step), std::move(retained)}, params, {ring, layers, lanes},
+            {LATENT_ATTENTION_DIM / 4, 1, 1});
+  graph.addresses(std::move(addresses), true);
+}
+
+void LatentAttention::addOpenCommitBatched(metal::CommandGraph &graph, metal::MetalBuffer sourceKv,
+                                           metal::MetalBuffer sourceGate,
+                                           std::span<const metal::MetalBuffer> auxiliaryOut,
+                                           metal::MetalBuffer retained, std::span<const uint32_t> committed,
+                                           uint32_t width, uint32_t pairedCount, uint32_t maxLanes,
+                                           uint32_t sourceRows, uint32_t auxOpenOffset) {
+  const auto lanes = static_cast<uint32_t>(committed.size());
+  if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || lanes > maxLanes || !width || !pairedCount || !sourceRows ||
+      auxiliaryOut.size() != lanes || !retained)
+    throw std::invalid_argument("invalid batched latent open commit");
+  const uint64_t sourceBytes = uint64_t{pairedCount} * maxLanes * sourceRows * width * sizeof(float);
+  requireBytes(sourceKv, sourceBytes, "batched latent open kv");
+  requireBytes(sourceGate, sourceBytes, "batched latent open gate");
+  requireBytes(retained, uint64_t{lanes} * sizeof(uint32_t), "batched latent open retained");
+  const uint64_t auxNeeded = uint64_t{auxOpenOffset} + uint64_t{pairedCount} * 2u * width * sizeof(float);
+  auto addresses = std::make_shared<std::vector<metal::MetalBuffer>>();
+  addresses->reserve(lanes);
+  for (uint32_t l = 0; l < lanes; ++l) {
+    requireBytes(auxiliaryOut[l], auxNeeded, "batched latent open auxiliary");
+    addresses->push_back(auxiliaryOut[l]);
+  }
+  LatentOpenBatchedParams params{width, pairedCount, lanes, maxLanes, sourceRows, auxOpenOffset, {}};
+  std::copy(committed.begin(), committed.end(), params.committed);
+  graph.add("latent_open_commit_batched", {std::move(sourceKv), std::move(sourceGate), std::move(retained)}, params,
+            {(width + 63u) / 64u, pairedCount, lanes}, {64, 1, 1});
+  graph.addresses(std::move(addresses), true);
 }
 
 void LatentAttention::addLaneRows(metal::CommandGraph &graph, metal::MetalBuffer from, metal::MetalBuffer to,

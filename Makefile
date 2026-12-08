@@ -332,6 +332,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/PrefillHelperSession.cpp \
 	runtime/model/DSpark.cpp \
 	runtime/model/DSparkDraft.cpp \
+	runtime/model/DSparkMarkovTrainer.cpp \
 	runtime/model/GgufImage.cpp \
 	runtime/model/GgufTarget.cpp \
 	runtime/model/SafetensorsImage.cpp \

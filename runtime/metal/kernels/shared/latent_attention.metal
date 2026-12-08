@@ -1,6 +1,7 @@
 #include "metal/abi/LatentAttention.h"
 #include "metal/kernels/common/kv_extent.h"
 #include "metal/kernels/common/latent_fp4.h"
+#include "metal/kernels/common/latent_round.h"
 #include "metal/kernels/common/sgmatrix.h"
 
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -1510,4 +1511,123 @@ kernel void latent_lane_rows(device const uint *from [[buffer(0)]], device uint 
   if (i) return;
   counts[lane] = layout.rows;
   strided[lane] = {lane * p.stride, layout.rows};
+}
+
+// 功能：融合隐注意力 Split-K 部分和累加、逆向 RoPE、32 元素块 FP8 E4M3 网格舍入及分组主序写出，
+//      省去 s.out 中间 FP32 缓冲整幅读写与一次独立旋转派发，与 latent_attention_sum 后接 latent_rotation_f32 逐比特一致。
+// 参数：parts Split-K 部分和 [rows][splits][heads][512]；frequencies RoPE 频率；positions 行位置；
+//      output 输出缓冲（bf16）；p 融合参数；group/lane/sg 线程坐标。
+// 返回值：无。
+[[max_total_threads_per_threadgroup(LATENT_ATTENTION_THREADS)]]
+kernel void latent_attention_sum_rot_fp8(device const float *parts [[buffer(0)]],
+                                         device const float *frequencies [[buffer(1)]],
+                                         device const uint *positions [[buffer(2)]],
+                                         device bfloat *output [[buffer(3)]],
+                                         constant LatentAttentionSumRotParams &p [[buffer(4)]],
+                                         uint2 group [[threadgroup_position_in_grid]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]]) {
+#pragma clang fp contract(off)
+  const uint row = group.x, vector = group.y * 8u + sg;
+  if (row >= p.rows || vector >= p.heads) return;
+  constexpr uint n = kDim / 32u;
+  const uint first = lane * n;
+  const ulong width = ulong(p.heads) * kDim;
+  device const float *part = parts + ulong(row) * p.splits * width + ulong(vector) * kDim + first;
+  float v[n];
+  for (uint i = 0; i < n; i += 4u) {
+    float4 sum = 0.0f;
+    for (uint s = 0; s < p.splits; ++s) sum += *reinterpret_cast<device const float4 *>(part + ulong(s) * width + i);
+    v[i + 0u] = sum.x;
+    v[i + 1u] = sum.y;
+    v[i + 2u] = sum.z;
+    v[i + 3u] = sum.w;
+  }
+  const uint tail = kDim - 2u * p.rope_pairs;
+  const float position = float(positions[row]);
+  for (uint i = 0; i < n; i += 2u) {
+    if (first + i < tail) continue;
+    const float angle = position * frequencies[(first + i - tail) / 2u];
+    const float cosine = precise::cos(angle), sine = -precise::sin(angle);
+    const float even = v[i], odd = v[i + 1u];
+    v[i] = even * cosine - odd * sine;
+    v[i + 1u] = even * sine + odd * cosine;
+  }
+  float amax = 0.0f;
+  for (uint i = 0; i < n; ++i) amax = max(amax, fabs(v[i]));
+  amax = max(amax, simd_shuffle_xor(amax, ushort(1)));
+  const float scale = latent_ceil_pow2(precise::divide(max(amax, 1e-4f), kLatentFp8Max));
+  for (uint i = 0; i < n; ++i)
+    v[i] = latent_round_e4m3(clamp(v[i] / scale, -kLatentFp8Max, kLatentFp8Max)) * scale;
+  ulong out_base = (ulong(row) * p.heads + vector) * kDim + first;
+  if (p.output_groups > 1u) {
+    const uint vpg = p.heads / p.output_groups;
+    const uint g = vector / vpg;
+    const uint vg = vector - g * vpg;
+    const uint stride = p.output_row_stride ? p.output_row_stride : p.rows;
+    out_base = ((ulong(g) * stride + row) * vpg + vg) * kDim + first;
+  }
+  for (uint i = 0; i < n; i += 4u)
+    *reinterpret_cast<device bfloat4 *>(output + out_base + i) =
+        bfloat4(float4(v[i + 0u], v[i + 1u], v[i + 2u], v[i + 3u]));
+}
+
+// 功能：3D 网格 {ring, layers, lanes} 批量提交所有层与所有活跃道的局部滑动窗口隐向量环，
+//      消除 40*lanes 次逐层逐道独立派发。
+// 参数：step 步内隐向量 [layers][layer_row_stride][512]；retained 各道保留掩码；p 批量环参数；
+//      addrs 地址表（ring_layer_bytes > 0 时为 [in_0..in_{L-1}, out_0..out_{L-1}]，否则为原地环 [layer*lanes + lane]）；
+//      group/tid 线程坐标。
+// 返回值：无。
+kernel void latent_ring_update_batched(device const bfloat *step [[buffer(0)]],
+                                       device const uint *retained [[buffer(1)]],
+                                       constant LatentRingBatchedParams &p [[buffer(2)]],
+                                       constant ulong *addrs [[buffer(3)]],
+                                       uint3 group [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+  const uint slot = group.x, layer = group.y, lane = group.z, d = tid * 4u;
+  if (slot >= p.ring || layer >= p.layers || lane >= p.lanes || d >= kDim) return;
+  device const bfloat *ring_in = nullptr;
+  device bfloat *ring_out = nullptr;
+  if (p.ring_layer_bytes) {
+    ring_in = reinterpret_cast<device const bfloat *>(addrs[lane] + ulong(layer) * p.ring_layer_bytes);
+    ring_out = reinterpret_cast<device bfloat *>(addrs[p.lanes + lane] + ulong(layer) * p.ring_layer_bytes);
+  } else {
+    device bfloat *inplace = reinterpret_cast<device bfloat *>(addrs[layer * p.lanes + lane]);
+    ring_in = inplace;
+    ring_out = inplace;
+  }
+  device const bfloat *lane_step =
+      step + (ulong(layer) * p.layer_row_stride + ulong(lane) * p.stride) * kDim;
+  const uint committed = p.committed[lane];
+  const uint kept = min(uint(popcount(retained[lane])), p.stride), end = committed + kept;
+  device const bfloat *from = ring_in + ulong(slot) * kDim;
+  if (end) {
+    const uint last = end - 1u, back = (last + p.ring - slot) % p.ring;
+    if (last >= back && last - back >= committed) from = lane_step + ulong(last - back - committed) * kDim;
+  }
+  *reinterpret_cast<device bfloat4 *>(ring_out + ulong(slot) * kDim + d) =
+      *reinterpret_cast<device const bfloat4 *>(from + d);
+}
+
+// 功能：3D 网格 {(width+63)/64, paired_count, lanes} 批量提交所有配对 KV 源与所有活跃道的开放组状态，
+//      消除 5*lanes 次独立派发。
+// 参数：source_kv/source_gate 验证步暂存 [paired][max_lanes][source_rows][width]；retained 各道保留掩码；
+//      p 批量开放组参数；aux_addrs 各道辅助输出缓冲基址；group/tid 线程坐标。
+// 返回值：无。
+kernel void latent_open_commit_batched(device const float *source_kv [[buffer(0)]],
+                                       device const float *source_gate [[buffer(1)]],
+                                       device const uint *retained [[buffer(2)]],
+                                       constant LatentOpenBatchedParams &p [[buffer(3)]],
+                                       constant ulong *aux_addrs [[buffer(4)]],
+                                       uint3 group [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+  const uint d = group.x * 64u + tid, paired = group.y, lane = group.z;
+  if (d >= p.width || paired >= p.paired_count || lane >= p.lanes) return;
+  const uint kept = popcount(retained[lane]);
+  if (!((p.committed[lane] + kept) & 1u)) return;
+  const ulong lane_offset = (ulong(paired) * p.max_lanes + lane) * p.source_rows * p.width + ulong(kept) * p.width;
+  device float *open = reinterpret_cast<device float *>(
+      aux_addrs[lane] + ulong(p.aux_open_offset) + ulong(paired) * 2u * p.width * sizeof(float));
+  open[d] = source_kv[lane_offset + d];
+  open[p.width + d] = source_gate[lane_offset + d];
 }

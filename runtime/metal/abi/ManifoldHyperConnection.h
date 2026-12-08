@@ -42,10 +42,12 @@ struct ManifoldHyperParams {
   // The epsilon of the weights (hc_eps) and of the RMS norms.
   float hc_epsilon;
   float norm_epsilon;
+  // mhc_mix_fused 跨块归约原子计数器在 chunks 缓冲内的 32 位字偏移（位于暂存区尾部）。
+  uint32_t counter_offset;
 };
 
-static_assert(sizeof(ManifoldHyperParams) == 20,
-              "manifold hyper-connection parameters are 20 bytes on both sides");
+static_assert(sizeof(ManifoldHyperParams) == 24,
+              "manifold hyper-connection parameters are 24 bytes on both sides");
 
 // Each row's streams averaged into bf16 columns from `offset` on of rows
 // `stride` wide (mhc_stream_mean): a DSpark draft's view of the target's

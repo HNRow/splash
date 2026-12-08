@@ -303,18 +303,112 @@ void quantizeMxfp8Block(const float *values, uint8_t *block, const std::string &
     throw GgufError(name + " holds a value MXFP8 does not hold exactly");
 }
 
-// Native Q8_0 or MXFP8 bytes (the format of rows.type)
+// 功能：将 32 个 FP32 值按最近偶数舍入（RNE）有损量化为一个 33 字节 MXFP8 原生块（1 字节 E8M0 指数 + 32 字节 OCP E4M3，饱和至 ±448 避免 0x7F NaN）。
+// 参数：values 长度为 32 的源浮点数组；block 输出的 33 字节 MXFP8 原生块；name 张量名（含非有限值时报错）。
+// 返回值：无。
+void quantizeMxfp8LossyBlock(const float *values, uint8_t *block, const std::string &name) {
+  float maximum = 0.0F;
+  bool finite = true;
+  for (uint32_t i = 0; i < 32; ++i) {
+    finite &= std::isfinite(values[i]);
+    maximum = std::max(maximum, std::fabs(values[i]));
+  }
+  if (!finite) throw GgufError(name + " holds a non-finite value for MXFP8");
+  if (maximum == 0.0F) {
+    std::memset(block, 0, 33);
+    return;
+  }
+  int scaleExp = -127;
+  int maxExp = 0;
+  const float maxFrac = std::frexp(maximum, &maxExp); // maximum = maxFrac * 2^maxExp, maxFrac in [0.5, 1)
+  // OCP E4M3 最大幅值为 448 = 0.875 * 2^9；若 maxFrac > 0.875 则需多进一档指数以免裁剪最大值。
+  scaleExp = std::clamp(maxExp - 9 + (maxFrac > 0.875F ? 1 : 0), -127, 127);
+  block[0] = static_cast<uint8_t>(scaleExp + 127);
+  const float invScale = std::ldexp(1.0F, -scaleExp);
+  constexpr float kSubnormalLimit = 7.5F / 512.0F; // 7.5 * 2^-9：低于此阈值落入 E4M3 亚正规区间
+  for (uint32_t i = 0; i < 32; ++i) {
+    const uint32_t sign = (std::bit_cast<uint32_t>(values[i]) >> 24) & 0x80U;
+    const float y = std::min(std::fabs(values[i]) * invScale, 448.0F);
+    uint8_t code = 0;
+    if (y < kSubnormalLimit) {
+      const int m = static_cast<int>(std::nearbyint(y * 512.0F));
+      code = m >= 8 ? 0x08U : static_cast<uint8_t>(m);
+    } else {
+      int e = std::ilogb(y);
+      const float step = std::ldexp(1.0F, e - 3);
+      int q = static_cast<int>(std::nearbyint(y / step));
+      if (q == 16) {
+        ++e;
+        q = 8;
+      }
+      if (e > 8 || (e == 8 && q > 14)) {
+        code = 0x7EU; // ±448.0（跳过 0x7F NaN）
+      } else {
+        code = static_cast<uint8_t>(((e + 7) << 3) | (q - 8));
+      }
+    }
+    block[1 + i] = static_cast<uint8_t>(sign | code);
+  }
+}
+
+// 功能：将 32 个 FP32 值按最近偶数舍入（RNE）有损量化为一个 17 字节 GGUF MXFP4 原生块（1 字节 E8M0 指数 + 16 字节半块交错 E2M1 码）。
+// 参数：values 长度为 32 的源浮点数组；block 输出的 17 字节 MXFP4 原生块（元素 l 在低 4 位，16+l 在高 4 位）；name 张量名。
+// 返回值：无。
+void quantizeMxfp4LossyBlock(const float *values, uint8_t *block, const std::string &name) {
+  float maximum = 0.0F;
+  bool finite = true;
+  for (uint32_t i = 0; i < 32; ++i) {
+    finite &= std::isfinite(values[i]);
+    maximum = std::max(maximum, std::fabs(values[i]));
+  }
+  if (!finite) throw GgufError(name + " holds a non-finite value for MXFP4");
+  if (maximum == 0.0F) {
+    std::memset(block, 0, 17);
+    return;
+  }
+  int maxExp = 0;
+  const float maxFrac = std::frexp(maximum, &maxExp); // maximum = maxFrac * 2^maxExp, maxFrac in [0.5, 1)
+  // FmtMXFP4 解码为 2^(e - 128) * {0, 1, 2, 3, 4, 6, 8, 12} = 2^(e - 127) * {0, 0.5, 1, 1.5, 2, 3, 4, 6}；
+  // 最大幅值 6.0 = 0.75 * 2^3，当 maxFrac > 0.875（对应 7.0，6 与下一档 8 的中点）时指数进一档误差更小。
+  const int biasedExp = std::clamp(maxExp - 3 + (maxFrac > 0.875F ? 1 : 0) + 127, 0, 254);
+  const auto e = static_cast<uint8_t>(biasedExp);
+  block[0] = e;
+  const uint32_t halfScaleBits = e < 2 ? (0x00200000U << e) : (static_cast<uint32_t>(e - 1) << 23);
+  const float invHalfScale = 1.0F / std::bit_cast<float>(halfScaleBits);
+  const auto encode = [&](float x) -> uint8_t {
+    const uint8_t sign = (std::bit_cast<uint32_t>(x) >> 28) & 0x08U;
+    const float u = std::fabs(x) * invHalfScale; // 目标格点 {0, 1, 2, 3, 4, 6, 8, 12}
+    uint8_t mag = 0;
+    if (u <= 0.5F) mag = 0;
+    else if (u < 1.5F) mag = 1;
+    else if (u <= 2.5F) mag = 2;
+    else if (u < 3.5F) mag = 3;
+    else if (u <= 5.0F) mag = 4;
+    else if (u < 7.0F) mag = 5;
+    else if (u <= 10.0F) mag = 6;
+    else mag = 7;
+    return mag == 0 ? 0U : static_cast<uint8_t>(sign | mag);
+  };
+  for (uint32_t l = 0; l < 16; ++l)
+    block[1 + l] = static_cast<uint8_t>(encode(values[l]) | (encode(values[16 + l]) << 4));
+}
+
+// Native Q8_0, MXFP8 or MXFP4 bytes (the format of rows.type)
 // [column, column + span) of `count` rows of a tensor of BF16 or F16 values,
 // a GGUF's or a checkpoint's, from source row `start` on, back to back, each
-// 32 values built as quantizeQ8_0Block rounds them or as quantizeMxfp8Block
+// 32 values built as quantizeQ8_0Block, quantizeMxfp8LossyBlock,
+// quantizeMxfp4LossyBlock rounds them or as quantizeMxfp8Block
 // holds them. One read per run of rows when they are read whole, else per
 // row.
 void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column,
                          uint64_t span, uint8_t *to) {
   const uint32_t id = gguf_format_of(rows.type);
-  if (id != GGUF_FMT_Q80 && id != GGUF_FMT_MXFP8)
-    throw GgufError("16-bit values are built into Q8_0 or MXFP8 rows alone: " + rows.name);
-  const bool mxfp8 = id == GGUF_FMT_MXFP8;
+  if (id != GGUF_FMT_Q80 && id != GGUF_FMT_MXFP8 && (id != GGUF_FMT_MXFP4 || !rows.lossyFloat16))
+    throw GgufError("16-bit values are built into Q8_0, MXFP8 or lossy MXFP4 rows alone: " + rows.name);
+  const auto quantizer = id == GGUF_FMT_MXFP4                    ? quantizeMxfp4LossyBlock
+                         : id == GGUF_FMT_MXFP8 && rows.lossyFloat16 ? quantizeMxfp8LossyBlock
+                         : id == GGUF_FMT_MXFP8                  ? quantizeMxfp8Block
+                                                                 : quantizeQ8_0Block;
   const QuantFormat &format = kQuantFormats[id];
   if (column % format.block_bytes || span % format.block_bytes)
     throw GgufError(std::string(format.name) + " rows are built by whole blocks: " + rows.name);
@@ -332,8 +426,8 @@ void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
       values[i] = widenFloat16(bits, float16);
     }
     for (uint64_t b = 0; b < perRead * blocks; ++b)
-      (mxfp8 ? quantizeMxfp8Block : quantizeQ8_0Block)(values.data() + b * format.block_elements,
-                                                        to + row * span + b * format.block_bytes, rows.name);
+      quantizer(values.data() + b * format.block_elements,
+                to + row * span + b * format.block_bytes, rows.name);
   }
 }
 

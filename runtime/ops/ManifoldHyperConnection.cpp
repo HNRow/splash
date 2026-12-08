@@ -27,8 +27,8 @@ void requireMixes(const metal::MetalBuffer &mixes, uint32_t rows) {
   requireBytes(mixes, uint64_t{rows} * MHC_MIXES * sizeof(float), "manifold hyper-connection mixes");
 }
 
-ManifoldHyperParams params(ManifoldHyperShape shape, uint32_t rows) {
-  return {rows, shape.hidden, shape.iterations, shape.hcEpsilon, shape.normEpsilon};
+ManifoldHyperParams params(ManifoldHyperShape shape, uint32_t rows, uint32_t counterOffset = 0) {
+  return {rows, shape.hidden, shape.iterations, shape.hcEpsilon, shape.normEpsilon, counterOffset};
 }
 
 } // namespace
@@ -63,13 +63,19 @@ void ManifoldHyperConnection::addStreamMean(metal::CommandGraph &graph, metal::M
             {rows, (shape.hidden + kThreads - 1) / kThreads, 1}, {kThreads, 1, 1});
 }
 
+// 功能：计算流形超连接混合所需暂存字节数（包含部分和与尾部 128 字节对齐的跨块归约原子计数器区）。
+// 参数：shape 流形超连接形状；rows 最大行数。
+// 返回值：总暂存字节数。
 uint64_t ManifoldHyperConnection::mixScratchBytes(ManifoldHyperShape shape, uint32_t rows) noexcept {
   const uint64_t chunks = (uint64_t{shape.width()} + MHC_MIX_CHUNK - 1) / MHC_MIX_CHUNK;
-  return uint64_t{rows} * chunks * MHC_MIX_ROW_PARTIALS * sizeof(float);
+  const uint64_t partialBytes = uint64_t{rows} * chunks * MHC_MIX_ROW_PARTIALS * sizeof(float);
+  const uint64_t groups = (uint64_t{rows} + MHC_MIX_ROWS - 1) / MHC_MIX_ROWS;
+  const uint64_t counterBytes = ((groups * sizeof(uint32_t) + 127) / 128) * 128;
+  return partialBytes + counterBytes;
 }
 
-// 功能：计算流形超连接混合权重（两阶段部分和与 Sinkhorn 平衡）。
-// 参数：graph 计算图；streams 流形状态；fn/scale/base 混合投影与参数；chunks 部分和暂存；mixes 输出；shape 形状；rows 行数。
+// 功能：计算流形超连接混合权重（默认单核融合 mhc_mix_fused，SPLASH_MHC_FUSED_MIX=0 时回退两阶段核）。
+// 参数：graph 计算图；streams 流形状态；fn/scale/base 混合投影与参数；chunks 部分和及尾部计数暂存；mixes 输出；shape 形状；rows 行数。
 // 返回值：无。
 void ManifoldHyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer fn,
                                      metal::MetalBuffer scale, metal::MetalBuffer base, metal::MetalBuffer chunks,
@@ -82,8 +88,18 @@ void ManifoldHyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBuf
   requireBytes(chunks, mixScratchBytes(shape, rows), "manifold hyper-connection partial sums");
   requireMixes(mixes, rows);
   const uint32_t count = (shape.width() + MHC_MIX_CHUNK - 1) / MHC_MIX_CHUNK;
-  graph.add("mhc_mix_partial", {std::move(streams), std::move(fn), chunks}, params(shape, rows),
-            {(rows + MHC_MIX_ROWS - 1) / MHC_MIX_ROWS, count, 1}, {kThreads, 1, 1});
+  const uint32_t groups = (rows + MHC_MIX_ROWS - 1) / MHC_MIX_ROWS;
+  if (mixFusionEnabled()) {
+    // 计数器固定置于 chunks 缓冲最末端，确保同一缓冲在不同 rows 间复用时绝不与前部脏部分和重叠。
+    const auto counterOffset = static_cast<uint32_t>(chunks.sizeBytes() / sizeof(uint32_t) - groups);
+    graph.add("mhc_mix_fused",
+              {std::move(streams), std::move(fn), std::move(chunks), std::move(scale), std::move(base),
+               std::move(mixes)},
+              params(shape, rows, counterOffset), {groups, count, 1}, {kThreads, 1, 1});
+    return;
+  }
+  graph.add("mhc_mix_partial", {std::move(streams), std::move(fn), chunks}, params(shape, rows), {groups, count, 1},
+            {kThreads, 1, 1});
   graph.add("mhc_mix_finish", {std::move(chunks), std::move(scale), std::move(base), std::move(mixes)},
             params(shape, rows), {rows, 1, 1}, {32, 1, 1});
 }
@@ -131,7 +147,7 @@ void ManifoldHyperConnection::addPost(metal::CommandGraph &graph, metal::MetalBu
             {rows, (shape.hidden + kThreads - 1) / kThreads, 1}, {kThreads, 1, 1});
 }
 
-// 功能：子层后残差更新并接下一子层前混合 RMSNorm；大批量且 hidden 为 4 的倍数时单核融合（每行只读一次四流），
+// 功能：子层后残差更新并接下一子层前混合 RMSNorm；hidden 为 4 的倍数时全行数（含解码与预填充）单核融合（每行只读一次四流），
 //      否则依次派发 addPost 与 addPreNorm。两种路径逐比特一致。
 // 参数：graph 计算图；streams 流形状态；branch 子层输出；mixes 混合权重；norm 下一子层归一化权重；
 //      output 下一子层输入；shape 形状参数；rows 行数。
@@ -140,7 +156,7 @@ void ManifoldHyperConnection::addPostPreNorm(metal::CommandGraph &graph, metal::
                                              metal::MetalBuffer branch, metal::MetalBuffer mixes,
                                              metal::MetalBuffer norm, metal::MetalBuffer output,
                                              ManifoldHyperShape shape, uint32_t rows) {
-  if (shape.hidden % 4 != 0 || rows < kWideRows || !postPreNormFusionEnabled()) {
+  if (shape.hidden % 4 != 0 || !postPreNormFusionEnabled()) {
     addPost(graph, streams, std::move(branch), mixes, shape, rows);
     addPreNorm(graph, std::move(streams), std::move(mixes), std::move(norm), std::move(output), shape, rows);
     return;
@@ -156,13 +172,24 @@ void ManifoldHyperConnection::addPostPreNorm(metal::CommandGraph &graph, metal::
             params(shape, rows), {rows, 1, 1}, {kThreads, 1, 1});
 }
 
-// 功能：融合开关，默认开启；SPLASH_MHC_POST_PRE_NORM=0 关闭（用于对照与回退）。
+// 功能：混合单核融合开关，默认开启；SPLASH_MHC_FUSED_MIX=0 关闭（用于对照与回退）。
+// 参数：无。
+// 返回值：启用单核混合返回 true，否则返回 false。
+bool ManifoldHyperConnection::mixFusionEnabled() noexcept {
+  const char *value = std::getenv("SPLASH_MHC_FUSED_MIX");
+  return !value || (std::string_view(value) != "0" && std::string_view(value) != "off" &&
+                    std::string_view(value) != "false" && std::string_view(value) != "OFF" &&
+                    std::string_view(value) != "FALSE");
+}
+
+// 功能：残差后更新+前归一化融合开关，默认开启；SPLASH_MHC_POST_PRE_NORM=0 关闭（用于对照与回退）。
+// 参数：无。
+// 返回值：启用融合返回 true，否则返回 false。
 bool ManifoldHyperConnection::postPreNormFusionEnabled() noexcept {
-  static const bool enabled = [] {
-    const char *value = std::getenv("SPLASH_MHC_POST_PRE_NORM");
-    return !value || std::string_view(value) != "0";
-  }();
-  return enabled;
+  const char *value = std::getenv("SPLASH_MHC_POST_PRE_NORM");
+  return !value || (std::string_view(value) != "0" && std::string_view(value) != "off" &&
+                    std::string_view(value) != "false" && std::string_view(value) != "OFF" &&
+                    std::string_view(value) != "FALSE");
 }
 
 } // namespace splash::ops

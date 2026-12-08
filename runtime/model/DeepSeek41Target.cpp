@@ -409,12 +409,14 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
     layoutScratch(layout, mhc_, rowBytes, s, kPrefillRows, kLayerTile, true, chunk == 0, false,
                   allocate(allocatedPrefill_));
   }
+  std::memset(prefill_.front().mixChunks.contents(), 0, prefill_.front().mixChunks.sizeBytes());
   chunkHasVisual_.assign(prefillChunks_, 0);
   layoutGroupedMoe(layout, prefillChunks_, geometry_.groupedMoePrefill, geometry_.moeInt8Experts, groupedMoeInput_,
                    groupedMoeOutput_, groupedMoeVisualMask_, groupedMoeScratch_, allocate(allocatedPrefill_));
   verify_ = std::make_unique<Scratch>();
   layoutScratch(layout, mhc_, rowBytes, *verify_, kLanes * kVerifyRows, kLanes * kVerifyRows, true, true, true,
                 allocate(allocatedDecode_));
+  std::memset(verify_->mixChunks.contents(), 0, verify_->mixChunks.sizeBytes());
 }
 
 DeepSeek41Target::~DeepSeek41Target() = default;
@@ -969,9 +971,21 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
     kv = backend_.view(s.sourceKv, at, laneBytes);
     gate = backend_.view(s.sourceGate, at, laneBytes);
   }
-  addFloatProjection(graph, input, compressor.kv, rowsOf<float>(kv, 1, n, kLatent), n, operators_.linear());
-  if (ratio > 1)
-    addFloatProjection(graph, input, *compressor.gate, rowsOf<float>(gate, 1, n, kLatent), n, operators_.linear());
+  if (ratio > 1 && ops::LatentRotation::fusedEnabled()) {
+    const ops::QuantizedSegment &kvSeg = compressor.kv.blocks().segments.front();
+    const ops::QuantizedSegment &gateSeg = compressor.gate->blocks().segments.front();
+    const std::array<ops::FloatProjection, 2> projs{{
+        {&kvSeg, rowsOf<float>(kv, 1, n, kLatent), kLatent, 0,
+         operators_.linear().ggufFloatTile(n, compressor.kv.outputSize, kvSeg.formatId)},
+        {&gateSeg, rowsOf<float>(gate, 1, n, kLatent), kLatent, 0,
+         operators_.linear().ggufFloatTile(n, compressor.gate->outputSize, gateSeg.formatId)},
+    }};
+    ops::addGgufFloat(graph, input, projs, n, ops::FloatOutput::Float32);
+  } else {
+    addFloatProjection(graph, input, compressor.kv, rowsOf<float>(kv, 1, n, kLatent), n, operators_.linear());
+    if (ratio > 1)
+      addFloatProjection(graph, input, *compressor.gate, rowsOf<float>(gate, 1, n, kLatent), n, operators_.linear());
+  }
   // An fp32 row copies as a row of bf16 pairs.
   constexpr uint32_t row = 2 * kLatent;
   if (open) {
@@ -990,11 +1004,11 @@ void DeepSeek41Target::addSourceGroups(metal::CommandGraph &graph, const Scratch
     else
       pooled = rowsOf<float>(kv, start, groups, kLatent);
     const metal::MetalBuffer &freqs = frequencies_[1];
-    ops::LatentRotation::add(graph, pooled, true, compressor.norm.buffer, freqs, positions, s.groupNormalized,
-                             {1, kLatent, 0, false, ops::LatentRounding::None, true, d_.normEpsilon}, groups);
-    ops::LatentRotation::add(graph, pooled, true, compressor.norm.buffer, freqs, positions, s.compressed,
-                             {1, kLatent, pairs, false, ops::LatentRounding::Fp4E4m3Scale, true, d_.normEpsilon},
-                             groups);
+    ops::LatentRotation::addDualOut(graph, pooled, compressor.norm.buffer, freqs, positions, s.groupNormalized,
+                                    s.compressed,
+                                    {1, kLatent, pairs, false, ops::LatentRounding::Fp4E4m3Scale, true,
+                                     d_.normEpsilon},
+                                    groups);
     addFloatProjection(graph, s.groupNormalized, compressor.indexKey, s.indexKeysFloat, groups, operators_.linear());
     ops::LatentRotation::add(graph, s.indexKeysFloat, true, compressor.indexKeyNorm.buffer, freqs, positions,
                              s.indexKeys,
@@ -1133,11 +1147,13 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
                                              mhc_, rows);
   // The rows' latents, normed, rotated at their positions and rounded to
   // FP8; a decode step keeps every layer's for its commit.
+  const bool fuseDecodeRot = decode && ops::LatentRotation::fusedEnabled();
   const metal::MetalBuffer latents =
       decode ? rowsOf<uint16_t>(s.layerLatents, index * s.rows, s.rows, kLatent) : s.latents;
   project(graph, normalized, layer.kv, s.latentsRaw, rows, linear, decode);
-  ops::LatentRotation::add(graph, s.latentsRaw, false, layer.kvNorm.buffer, freqs, positionsAll, latents,
-                           {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d_.normEpsilon}, rows);
+  if (!fuseDecodeRot)
+    ops::LatentRotation::add(graph, s.latentsRaw, false, layer.kvNorm.buffer, freqs, positionsAll, latents,
+                             {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d_.normEpsilon}, rows);
   if (layer.compressor && !skipCompressor)
     for (const Rows &sequence : sequences) addSourceGroups(graph, s, index, sequence, normalized, kvLayers);
   const uint32_t tile = decode ? rows : kLayerTile;
@@ -1148,12 +1164,16 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
     project(graph, decode ? normalized : fromRow(normalized, begin, hidden, 2), layer.queryA, s.qa, n, linear, decode);
     ops::LatentRotation::add(graph, s.qa, false, layer.queryNorm.buffer, freqs, positions, s.qr,
                              {1, d_.queryRank, 0, false, ops::LatentRounding::None, true, d_.normEpsilon}, n);
-    project(graph, s.qr, layer.queryB, s.q, n, linear, decode);
-    ops::LatentRotation::add(graph, s.q, false, layer.queryNorm.buffer, freqs, positions, s.qRotated,
-                             {heads, kLatent, pairs, false, ops::LatentRounding::None, false, 0.0F}, n);
-    // 多序列/多道步下，将与序列页表无关的索引器查询投影、旋转与权重投影外提为整批单次派发（8 道 64 行即可走 NAX，省 7 次权重重读）。
+    if (fuseDecodeRot) {
+      project(graph, s.qr, layer.queryB, s.qRotated, n, linear, decode);
+    } else {
+      project(graph, s.qr, layer.queryB, s.q, n, linear, decode);
+      ops::LatentRotation::add(graph, s.q, false, layer.queryNorm.buffer, freqs, positions, s.qRotated,
+                               {heads, kLatent, pairs, false, ops::LatentRounding::None, false, 0.0F}, n);
+    }
+    // 多序列/多道步（或解码三合一旋转融合启用时），将与序列页表无关的索引器查询投影、旋转与权重投影外提为整批单次派发。
     bool hoistedIndexer = false;
-    if (layer.indexer && sequences.size() > 1 && deepSeek41HoistIndexerEnabled()) {
+    if (layer.indexer && (sequences.size() > 1 || fuseDecodeRot) && deepSeek41HoistIndexerEnabled()) {
       for (const Rows &sequence : sequences) {
         const uint32_t first = std::max(sequence.rowBegin, begin);
         const uint32_t end = std::min(sequence.rowBegin + sequence.rows, begin + n);
@@ -1167,13 +1187,29 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
       const DeepSeek41IndexerWeights &indexer = *layer.indexer;
       const uint32_t idxHeads = d_.indexerHeads, idxDim = d_.indexerHeadDimension;
       addFloatProjection(graph, s.qr, indexer.query, s.indexQueries, n, operators_.linear());
-      ops::LatentRotation::add(graph, s.indexQueries, true, layer.queryNorm.buffer, frequencies_[1], positions,
-                               s.indexRotated,
-                               {idxHeads, idxDim, pairs, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0F}, n);
+      if (!fuseDecodeRot)
+        ops::LatentRotation::add(graph, s.indexQueries, true, layer.queryNorm.buffer, frequencies_[1], positions,
+                                 s.indexRotated,
+                                 {idxHeads, idxDim, pairs, false, ops::LatentRounding::Fp4Pow2Scale, false, 0.0F}, n);
       const ops::QuantizedSegment &weightSeg = indexer.weights.blocks().segments.front();
       ops::addGgufFloat(graph, decode ? normalized : fromRow(normalized, begin, hidden, 2), weightSeg, s.indexWeights,
                         n, idxHeads, 0, ops::FloatOutput::Float32,
                         operators_.linear().ggufFloatTile(n, idxHeads, weightSeg.formatId));
+    }
+    if (fuseDecodeRot) {
+      const uint32_t idxWidth = d_.indexerHeads * d_.indexerHeadDimension;
+      ops::LatentRotation::addFusedQkv(
+          graph,
+          {.kvRaw = rowsOf<uint16_t>(s.latentsRaw, 0, n, kLatent),
+           .kvNorm = layer.kvNorm.buffer,
+           .kvOut = rowsOf<uint16_t>(latents, 0, n, kLatent),
+           .qInOut = rowsOf<uint16_t>(s.qRotated, 0, n, width),
+           .idxIn = hoistedIndexer ? rowsOf<float>(s.indexQueries, 0, n, idxWidth) : metal::MetalBuffer{},
+           .idxOut = hoistedIndexer ? rowsOf<uint16_t>(s.indexRotated, 0, n, idxWidth) : metal::MetalBuffer{},
+           .qkvFrequencies = freqs,
+           .idxFrequencies = frequencies_[1],
+           .positions = positions},
+          n, heads, kLatent, hoistedIndexer ? d_.indexerHeads : 0u, d_.indexerHeadDimension, pairs, d_.normEpsilon);
     }
     // 多道解码步下若各道行步幅一致且支持 Metal 4 NAX，将 8 次串行隐注意力合并为单次全道 NAX 派发，消除 GPU 核闲置。
     bool batchDecodeAttn =
@@ -1186,6 +1222,19 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
       for (uint32_t i = 0; batchDecodeAttn && i < sequences.size(); ++i)
         if (sequences[i].rowBegin != i * laneStride || sequences[i].rows != laneStride) batchDecodeAttn = false;
     }
+    const uint32_t groupStride = decode ? s.rows : kLayerTile;
+    const bool zeroCopyOutA =
+        deepSeek41ZeroCopyOutAEnabled() && d_.outputGroups > 1 && heads % d_.outputGroups == 0;
+    const bool canFuseOutRot = fuseDecodeRot && zeroCopyOutA && (batchDecodeAttn || sequences.size() == 1);
+    const ops::LatentAttention::OutputRotation outRot{
+        .frequencies = freqs,
+        .positions = positions,
+        .rotatedOut = s.rotatedBack,
+        .ropePairs = pairs,
+        .outputGroups = d_.outputGroups,
+        .outputRowStride = groupStride,
+    };
+    bool outRotated = false;
     for (const Rows &sequence : sequences) {
       const uint32_t first = std::max(sequence.rowBegin, begin);
       const uint32_t end = std::min(sequence.rowBegin + sequence.rows, begin + n);
@@ -1209,14 +1258,15 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
           selectedStride, keyStride, count);
       if (!batchDecodeAttn) {
         const bool packedFp4 = geometry_.kvLayout.format == kv::Format::Fp4Packed;
-        ops::LatentAttention::add(
+        outRotated = ops::LatentAttention::add(
             graph, rowsOf<uint16_t>(s.qRotated, at, count, width),
             {rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent), ring(sequence.stateIn, index),
              window},
             {{}, sequence.pageTable, kvLayers[source], packedFp4}, keyIndices, keyCounts, layer.sinks,
             rowsOf<float>(s.scores, at, count, heads * keyStride), s.parts,
             rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count,
-            operators_.calibration().floatTile.neuralAccelerator);
+            operators_.calibration().floatTile.neuralAccelerator,
+            canFuseOutRot && at == 0 && count == n ? &outRot : nullptr);
       }
     }
     if (batchDecodeAttn) {
@@ -1228,7 +1278,7 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
         lanePages[i] = sequences[i].pageTable;
       }
       const bool packedFp4 = geometry_.kvLayout.format == kv::Format::Fp4Packed;
-      ops::LatentAttention::addBatched(
+      outRotated = ops::LatentAttention::addBatched(
           graph, rowsOf<uint16_t>(s.qRotated, 0, rows, width),
           {.step = rowsOf<uint16_t>(latents, 0, rows, kLatent),
            .rings = std::span(laneRings).first(laneCount),
@@ -1240,18 +1290,16 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
            .kv = kvLayers[source]},
           rowsOf<uint32_t>(s.keyIndices, 0, rows, keyStride), rowsOf<uint32_t>(s.keyCounts, 0, rows, 1), layer.sinks,
           rowsOf<float>(s.scores, 0, rows, heads * keyStride), rowsOf<float>(s.out, 0, rows, heads * kLatent), heads,
-          keyStride, scale, s.parts);
+          keyStride, scale, s.parts, canFuseOutRot ? &outRot : nullptr);
     }
-    const uint32_t groupStride = decode ? s.rows : kLayerTile;
-    const bool zeroCopyOutA =
-        deepSeek41ZeroCopyOutAEnabled() && d_.outputGroups > 1 && heads % d_.outputGroups == 0;
     if (zeroCopyOutA) {
       // 零拷贝路径：逆旋转直接按 [outputGroups][groupStride][groupWidth] 分组主序写出；
-      // 优先以单次分组投影核直写行主序 s.joined（消除 8 次小网格派发与后置 RowCopy::addJoinGroups），不满足时回退逐组派发。
-      ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
-                               {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F, d_.outputGroups,
-                                groupStride},
-                               n);
+      // 命中 Split-K 融合（outRotated == true）时已在 latent_attention_sum_rot_fp8 内一步完成。
+      if (!outRotated)
+        ops::LatentRotation::add(graph, s.out, true, layer.queryNorm.buffer, freqs, positions, s.rotatedBack,
+                                 {heads, kLatent, pairs, true, ops::LatentRounding::Fp8, false, 0.0F, d_.outputGroups,
+                                  groupStride},
+                                 n);
       const ops::Linear &linOp = decode ? operators_.decodeLinear() : operators_.linear();
       if (!linOp.addGroupedProjection(graph, s.rotatedBack, layer.outputA, s.joined, n, groupStride, linear)) {
         const uint64_t groupInBytes = uint64_t{groupStride} * groupWidth * sizeof(uint16_t);
@@ -1789,16 +1837,17 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
                             .laneRows = s.laneLayout};
   const ops::LinearScratch &linear = chunk.buffers.linearScratch;
   const metal::MetalBuffer hidden = chunk.buffers.hidden[1];
+  bool attentionInputReady = false;
   const auto encodeLayerBody = [&](uint32_t index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
+    const bool inputReady = std::exchange(attentionInputReady, false);
     if (const auto slot = geometry_.captureSlot(index))
       addStreamCapture(graph, s.streams, *slot, d.capturedTargetHidden, 0, rows);
+    // 注意力结束时将残差更新与本层 FFN 前混合 RMSNorm 融合（addStreamCapture 仅读取上一层更新后的 streams，互不干扰）。
     addAttention(graph, s, linear, true, index, sequences, rows, chunk.buffers.normalized,
-                 index ? s.ffnMixes : firstMixes_, kvLayers);
+                 index ? s.ffnMixes : firstMixes_, kvLayers, 0, false, &layer.ffnNorm.buffer, inputReady);
     ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
                                          s.mixChunks, s.ffnMixes, mhc_, rows);
-    ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer,
-                                             chunk.buffers.normalized, mhc_, rows);
     ops::MoE::addRouting(graph, ffn, layer.ffn, plan);
     if (layer.ffn.stream) {
       const ops::MoeLoadPart part{&ffn, &plan};
@@ -1806,7 +1855,18 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
                                 [&] { ops::MoE::addResident(graph, ffn, layer.ffn, plan); });
     }
     ops::MoE::addRouted(graph, ffn, layer.ffn, plan);
-    ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
+    const uint32_t next = index + 1;
+    if (next == layout.layers) {
+      ops::ManifoldHyperConnection::addPostPreNorm(graph, s.streams, s.ffnOut, s.ffnMixes, weights_.finalNorm.buffer,
+                                                   hidden, mhc_, rows);
+    } else if (!weights_.layers[next].engram) {
+      ops::ManifoldHyperConnection::addPostPreNorm(graph, s.streams, s.ffnOut, s.ffnMixes,
+                                                   weights_.layers[next].attentionNorm.buffer, chunk.buffers.normalized,
+                                                   mhc_, rows);
+      attentionInputReady = true;
+    } else {
+      ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
+    }
   };
   std::vector<uint32_t> engramIndices;
   engramIndices.reserve(engramLayers);
@@ -1874,8 +1934,6 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
       encodeLayerBody(index);
     }
   }
-  ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.ffnMixes, weights_.finalNorm.buffer, hidden, mhc_,
-                                           rows);
   std::array<uint32_t, kLanes> committed{};
   ops::LatentAttention::addLaneRows(graph, hidden, d.finalHidden, {.packed = chunk.buffers.laneRows},
                                     std::span(committed).first(lanes), stride, layout.hiddenSize / 2, false);
@@ -1896,6 +1954,24 @@ void DeepSeek41Target::addStateCommit(metal::CommandGraph &graph, QwenTargetComm
   QwenTarget::addStateCommit(graph, buffers, step);
   const Scratch &s = *verify_;
   const uint32_t window = weights_.layout.slidingWindow, stride = deepSeek41LaneStride(step);
+  if (ops::LatentRotation::fusedEnabled()) {
+    std::array<uint32_t, kLanes> committed{};
+    for (uint32_t lane = 0; lane < step.lanes; ++lane)
+      committed[lane] = static_cast<uint32_t>(preparedPositions_[lane]);
+    const uint32_t ringBytes = window * kLatent * sizeof(uint16_t);
+    ops::LatentAttention::addRingUpdateBatched(
+        graph, std::span(buffers.auxiliaryIn).first(step.lanes), std::span(buffers.auxiliaryOut).first(step.lanes),
+        s.layerLatents, buffers.retainedRows, std::span(committed).first(step.lanes), stride, s.rows, window,
+        weights_.layout.layers, ringBytes);
+    const auto pairedCount = static_cast<uint32_t>(std::popcount(d_.compressorLayers & d_.pairedLayers));
+    if (pairedCount) {
+      ops::LatentAttention::addOpenCommitBatched(
+          graph, s.sourceKv, s.sourceGate, std::span(buffers.auxiliaryOut).first(step.lanes), buffers.retainedRows,
+          std::span(committed).first(step.lanes), kLatent, pairedCount, kLanes, kVerifyRows + 1,
+          static_cast<uint32_t>(weights_.layout.deepseekWindowBytes()));
+    }
+    return;
+  }
   // Each lane's retained rows are the path its acceptance wrote, a chain's
   // first rows (QwenTargetCommitBuffers::retainedRows).
   for (uint32_t lane = 0; lane < step.lanes; ++lane) {

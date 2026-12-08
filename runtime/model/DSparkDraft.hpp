@@ -34,6 +34,8 @@
 
 namespace splash::model {
 
+class DSparkMarkovTrainer;
+
 // What a decode cycle's draft binds of the runtime's arenas.
 struct DSparkDecodeBuffers final {
   // bf16 [lanes][SPLASH_DRAFT_QUERY_ROWS][hidden]: each lane's block rows'
@@ -107,6 +109,10 @@ public:
   // forces or a lookup proposes in its place.
   void addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &tree,
                     std::span<const ops::DraftTreeLane> lanes) const;
+  // 功能：在目标模型验证完成后，向后台 CPU 马尔可夫在线训练器无锁投递单道因果前缀监督样本。
+  // 参数：lane 解码道号；anchorToken 本周期锚点 token；targetTokens 目标模型验证通过的真值序列。
+  // 返回值：无。
+  void observeDecodeLane(uint32_t lane, uint32_t anchorToken, std::span<const uint32_t> targetTokens) const noexcept;
 
   // A lane's ring keys hold the ring of `ringSlots` latents in their first
   // slots.
@@ -133,6 +139,7 @@ private:
   ops::MoeShape moeShape_{};
   uint32_t moeRouterFormat_ = ops::QuantizedSegment::kFloat32;
   std::unique_ptr<Scratch> scratch_;
+  std::unique_ptr<DSparkMarkovTrainer> trainer_;
   uint64_t allocated_ = 0;
 };
 
