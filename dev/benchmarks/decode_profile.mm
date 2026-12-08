@@ -38,8 +38,8 @@
 // hold its anchor, its row a step (R = 1, another engine's plain decode
 // step) or copied down a chain (more, another engine's verify of copied
 // tokens); --step-rows and --lane-rows give way to it. --experts on runs
-// one more cycle a width that copies each MoE visit's selection and prints
-// the mean distinct routed experts a visit. --serving-check on (with
+// --cycles more cycles a width that copy each MoE visit's selection and prints
+// the mean distinct routed experts a visit, overall and by experts and rows. --serving-check on (with
 // --warmups on) begins serving after the start's warmups, as a start that is
 // Ready does (MetalBackend::beginServing), then runs a cycle of every step's
 // rows of every width up to --widths, a row a lane to a verify block a lane,
@@ -64,6 +64,7 @@
 #include "engine/Types.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
+#include "ops/MoE.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/Vision.hpp"
 #include "metal/BackendInstrumentation.hpp"
@@ -158,7 +159,38 @@ struct Routing final {
   uint32_t rows = 0, topK = 0;
   double distinct = 0.0;
   std::array<double, kRouteBins.size() + 1> byRoutes{};
+  // 按（专家总数, 行数）分组：专家总数区分目标（384）与草稿（128）的 MoE。prefix[r - 1] 为前 r 行去重专家数之和：
+  // 已核验分组（moe_group_routes_verified）只取各 lane 的前若干行（目标为验证行，草稿为块行），其余行的路由不读专家。
+  struct Group final {
+    size_t visits = 0;
+    std::vector<double> prefix;
+  };
+  std::map<std::pair<uint32_t, uint32_t>, Group> byShape;
 };
+// 功能：读取派发快照选择缓冲中指定下标的专家编号。
+// 参数：snapshot 为 MoE 路由选择的派发快照；index 为 uint32_t 槽位下标。
+// 返回值：该槽位记录的专家编号。
+uint32_t snapshotIds(const metal::DispatchSnapshot &snapshot, uint64_t index) {
+  uint32_t id = 0;
+  std::memcpy(&id, snapshot.buffer.data() + index * sizeof(uint32_t), sizeof id);
+  return id;
+}
+// 功能：根据选择内核名查询每行末尾附带的共享专家切片数（ops/MoE.hpp：ids experts..experts+S-1）。
+// 参数：pipeline 为 MoE 路由选择管线名。
+// 返回值：对应编译路由配置的 sharedSlices 数量。
+uint32_t sharedSlicesOf(std::string_view pipeline) {
+  constexpr std::string_view base = "moe_route_select_f32";
+  if (!pipeline.starts_with(base)) throw std::runtime_error("not a MoE selection: " + std::string(pipeline));
+  pipeline.remove_prefix(base.size());
+  if (pipeline.starts_with("_e512")) pipeline.remove_prefix(5);
+  if (pipeline.ends_with("_vl")) pipeline.remove_suffix(3);
+  for (const ops::CompiledMoeRouting &compiled : ops::kCompiledMoeRoutings)
+    if (pipeline == compiled.selectSuffix) return compiled.sharedSlices;
+  throw std::runtime_error("unknown MoE selection suffix: " + std::string(pipeline));
+}
+// 功能：汇总一组路由选择快照的去重路由专家数、频次直方图及按前 r 行的累计去重曲线。
+// 参数：snapshots 为捕获到的 MoE 路由选择快照列表。
+// 返回值：汇总后的 Routing 统计结果。
 Routing routingOf(const std::vector<metal::DispatchSnapshot> &snapshots) {
   Routing routing;
   double distinct = 0.0;
@@ -168,18 +200,30 @@ Routing routingOf(const std::vector<metal::DispatchSnapshot> &snapshots) {
     std::memcpy(params, snapshot.parameters.data(), sizeof(params));
     routing.rows = params[0];
     routing.topK = params[3];
-    const uint64_t ids = uint64_t{routing.rows} * routing.topK;
-    if (snapshot.buffer.size() < ids * sizeof(uint32_t)) throw std::runtime_error("short MoE selection");
-    std::vector<uint32_t> selected(ids);
-    std::memcpy(selected.data(), snapshot.buffer.data(), ids * sizeof(uint32_t));
-    std::sort(selected.begin(), selected.end());
-    for (size_t first = 0; first < selected.size();) {
-      size_t last = first;
-      while (last < selected.size() && selected[last] == selected[first]) ++last;
-      const auto routes = static_cast<uint32_t>(last - first);
-      routing.byRoutes[std::ranges::lower_bound(kRouteBins, routes) - kRouteBins.begin()] += 1.0;
+    const uint32_t experts = params[2], stride = routing.topK + sharedSlicesOf(snapshot.pipelineName);
+    if (snapshot.buffer.size() < uint64_t{routing.rows} * stride * sizeof(uint32_t))
+      throw std::runtime_error("short MoE selection");
+    // 各行的路由专家（跳过共享槽），按行序累计去重：前 r 行的曲线只统计解码步（行数不超过一个验证块）。
+    std::vector<uint32_t> routes(experts + 1, 0);
+    const bool decode = routing.rows <= SPLASH_TARGET_VERIFY_ROWS;
+    Routing::Group *group = nullptr;
+    if (decode) {
+      group = &routing.byShape[{experts, routing.rows}];
+      group->prefix.resize(routing.rows, 0.0);
+      ++group->visits;
+    }
+    uint32_t count = 0;
+    for (uint32_t row = 0; row < routing.rows; ++row) {
+      for (uint32_t k = 0; k < routing.topK; ++k) {
+        const uint32_t expert = std::min(snapshotIds(snapshot, uint64_t{row} * stride + k), experts);
+        if (!routes[expert]++) ++count;
+      }
+      if (group) group->prefix[row] += count;
+    }
+    for (const uint32_t taken : routes) {
+      if (!taken) continue;
+      routing.byRoutes[std::ranges::lower_bound(kRouteBins, taken) - kRouteBins.begin()] += 1.0;
       distinct += 1.0;
-      first = last;
     }
   }
   routing.visits = snapshots.size();
@@ -208,12 +252,21 @@ void printExperts(const std::string &title, const Routing &routing) {
               "routes; experts a visit of 1/2-4/5-8/9-16/17+ routes %s\n",
               title.c_str(), routing.visits, routing.rows, routing.topK, routing.distinct,
               routing.distinct / (double(routing.rows) * routing.topK), routesHistogram(routing).c_str());
+  // 每个（专家总数, 行数）组一行：前 1..rows 行的平均去重专家数，供按字节核算每周期读的路由专家。
+  for (const auto &[shape, group] : routing.byShape) {
+    std::printf("%s routed experts of %u: %zu visits of %u rows, distinct over the first 1..%u rows:", title.c_str(),
+                shape.first, group.visits, shape.second, shape.second);
+    for (const double sum : group.prefix) std::printf(" %.2f", sum / double(group.visits));
+    std::printf("\n");
+  }
 }
 
 // The fused census of `cycles` captured cycles (--census on, --census-cycles):
 // each pipeline's dispatches of a cycle, in order and alone, run as one
 // command kCensusRounds times, the median, cycle by cycle; the whole cycle
-// alike. A line a pipeline, the most time first: its dispatches a cycle, us a
+// alike, each as its steady time: the difference of k and 3k back-to-back
+// runs in one command over 2k, which drops the memory clock's climb at a
+// command's start. A line a pipeline, the most time first: its dispatches a cycle, us a
 // dispatch and ms a cycle, the median over the cycles and their least and
 // most, and, where cycles were attributed (`attributed` of them in
 // `replayed`), its replayed us a dispatch and how many times the fused us
@@ -222,16 +275,30 @@ void printExperts(const std::string &title, const Routing &routing) {
 // when its dispatches run alone, so its line is its last visit's routing, not
 // each visit's. Each cycle's routed experts head the lines (routingOf).
 constexpr uint32_t kCensusRounds = 3;
+constexpr double kCensusSpan = 8e-3;
+constexpr uint32_t kCensusRepeats = 256;
 void printCensus(metal::MetalBackend &backend, const std::string &title,
                  const std::vector<std::vector<metal::CapturedCommand>> &cycles,
                  const std::vector<Routing> &routing, const Table &replayed, uint32_t attributed,
                  double fusedGpuSeconds) {
+  // 稳态耗时：派发在一条命令内重复 k 遍与 3k 遍（各 kCensusRounds 轮取中位），两者之差除以 2k。M5 Ultra 的内存在
+  // GPU 空闲时降频，连续负载约 3–4 ms 才回快档（2026-12-08 实测），差分去掉每条命令开头的升频损失；后端同一时刻
+  // 只允许一条命令在途，不能靠排在前面的预热命令。k 取单遍约 kCensusSpan 秒所需的遍数。
   const auto median = [&](std::span<const metal::ComputeDispatch> dispatches) {
-    std::vector<double> seconds;
-    for (uint32_t round = 0; round < kCensusRounds; ++round)
-      seconds.push_back(backend.submitCommandAsync(dispatches).wait().gpuSeconds);
-    std::sort(seconds.begin(), seconds.end());
-    return seconds[kCensusRounds / 2];
+    const auto timed = [&](uint32_t times) {
+      std::vector<metal::ComputeDispatch> repeated;
+      repeated.reserve(dispatches.size() * times);
+      for (uint32_t time = 0; time < times; ++time) repeated.insert(repeated.end(), dispatches.begin(), dispatches.end());
+      std::vector<double> seconds;
+      for (uint32_t round = 0; round < kCensusRounds; ++round)
+        seconds.push_back(backend.submitCommandAsync(repeated).wait().gpuSeconds);
+      std::sort(seconds.begin(), seconds.end());
+      return seconds[kCensusRounds / 2];
+    };
+    const double once = backend.submitCommandAsync(dispatches).wait().gpuSeconds;
+    const auto times = static_cast<uint32_t>(std::clamp(std::ceil(kCensusSpan / std::max(once, 1e-7)), 1.0,
+                                                        double(kCensusRepeats)));
+    return (timed(3 * times) - timed(times)) / (2.0 * times);
   };
   // The median and the least and most of values a cycle.
   struct Spread {
@@ -575,6 +642,10 @@ struct Answer final {
   uint32_t tokens = kAnswerTokens;
 };
 
+// 功能：--group-prefill on 时每条 prefill 命令按生产调度器的命令行数（CommandLimits::commandRows，DS41 常驻专家为
+// 4 个 2048 行分块共 8192 行）提交，使跨分块合并 MoE（groupedMoePrefill）与生产一致；off（默认）每条命令一个 2048 行分块。
+bool gGroupPrefill = false;
+
 void prefill(model::Runtime &executor, Lane &lane,
              std::span<const uint32_t> prompt, const Answer &answer) {
   EngineRequest request;
@@ -598,7 +669,7 @@ void prefill(model::Runtime &executor, Lane &lane,
   uint32_t offset = 0;
   while (offset < prompt.size()) {
     const uint32_t count = std::min<uint32_t>(
-        model::ExecutionLimits::prefillTokenBudget,
+        gGroupPrefill ? executor.commandLimits().commandRows : model::ExecutionLimits::prefillTokenBudget,
         static_cast<uint32_t>(prompt.size()) - offset);
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{lane.id, count, offset}},
@@ -779,6 +850,10 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("--verify-rows takes auto or all");
           verifyRows = value == "all" ? model::VerifyRows::All : model::VerifyRows::Auto;
           textOptions = true;
+        } else if (option == "--group-prefill") {
+          const std::string_view value(argv[index + 1]);
+          if (value != "on" && value != "off") throw std::invalid_argument("--group-prefill takes on or off");
+          gGroupPrefill = value == "on";
         } else if (option == "--warmups" || option == "--step-log" || option == "--block-plans" ||
                    option == "--serving-check") {
           const std::string_view value(argv[index + 1]);
@@ -1139,9 +1214,10 @@ int main(int argc, char **argv) {
           print(title, replayed, cycles, median.gpuSeconds);
         }
         if (routedExperts) {
-          // The routed experts of one more cycle, from each visit's selection.
+          // 再跑 --cycles 个周期，取每次 MoE 访问的选择（单个周期样本太少）。
           BackendInstrumentation::snapshotEvery(backend, "moe_route_select", 1);
-          static_cast<void>(cycleOf(active));
+          for (uint32_t cycle = 0; cycle < cycles; ++cycle)
+            static_cast<void>(cycleOf(active));
           BackendInstrumentation::snapshotEvery(backend, {}, 0);
           printExperts(title, routingOf(BackendInstrumentation::takeSnapshots(backend)));
         }

@@ -1280,6 +1280,9 @@ struct MetalBackend::Impl {
     // its events in `events`; none if it holds none.
     std::optional<Command> withEverySnapshot(const Command &command, std::vector<EventStep> &events) {
         events.assign(command.events.begin(), command.events.end());
+        // 拷贝主机步可能落进已有主机步的 beside 窗口（DS41 解码周期边跑目标边暂存 Engram 行），故在本命令内
+        // 取消 beside：这些派发改为等主机步做完再跑，顺序仍然正确，只是不再与主机步重叠，计时会变。
+        for (EventStep &step : events) step.beside = 0;
         bool any = false;
         for (size_t index = 0; index < command.dispatches.size(); ++index) {
             const ComputeDispatch &dispatch = command.dispatches[index];
